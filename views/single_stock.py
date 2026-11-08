@@ -53,16 +53,18 @@ def render_kline(stock_code: str, stock_name: str):
                       key=f"kline_m_{stock_code}")
     panels = c2.multiselect("副圖", ["KD", "MACD"], default=["KD", "MACD"], key=f"kline_p_{stock_code}")
     updown = c3.toggle("成交量依漲跌上色", key=f"kline_vc_{stock_code}")
+    show_va = c3.toggle("標示價值區 VAH／VAL", value=True, key=f"kline_va_{stock_code}")
     try:
         with st.spinner("正在讀取日線（FinMind）..."):
             df = _cached_price_history(stock_code)
         fig = make_kline_figure(df, f"{stock_name} {stock_code}", months, vol_updown=updown,
-                                panels=[p.lower() for p in panels])
+                                panels=[p.lower() for p in panels], show_value_area=show_va)
     except Exception as e:                      # noqa: BLE001  AnalysisError／資料不足
         st.error(f"無法生成日K線圖：{e}")
         return
     st.plotly_chart(fig, width="stretch", key=f"kline_{stock_code}")
     st.caption("紅漲綠跌；藍線 20EMA、棕線 60EMA；灰色橫條為區間分價量（每根K棒的量平均分配到最高～最低價）；"
+               "橘色虛線間的色帶為價值區（VAL～VAH，區間 70% 成交量所在價格帶，深灰橫條），紫線為 POC（量最大價位）；"
                "成交量單位：張；KD(9,3,3) 虛線為 20／80；MACD(12,26,9) 柱為 DIF−MACD，紅正綠負")
 
 

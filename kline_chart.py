@@ -1,5 +1,6 @@
 """
 台股日K線圖（仿券商 App；預設白底，可選暗色）：K棒 + 20/60 EMA + 分價量(Volume Profile) + 成交量
+＋價值區（VAH／VAL／POC，涵蓋 70% 成交量的價格帶）
 ＋選用副圖 KD(9,3,3)、MACD(12,26,9)。
 紅漲綠跌；區間最高／最低標註；標題列顯示開高低收、漲跌幅、EMA、成交量。
 
@@ -28,9 +29,11 @@ from plotly.subplots import make_subplots
 THEMES = {
     "light": dict(BG="#ffffff", GRID="#ececec", TXT="#333333", UP="#e03131", DOWN="#1f9d3f",
                   EMA20_C="#3b5bdb", EMA60_C="#b0784f", VP_C="rgba(120,120,120,0.16)", VOL_C="#2f8fe0",
+                  VP_IN_C="rgba(120,120,120,0.30)", VA_FILL="rgba(245,159,0,0.08)", VA_C="#e67700", POC_C="#ae3ec9",
                   K_C="#e08e00", D_C="#1c7ed6", DIF_C="#1c7ed6", DEA_C="#e08e00", REF_C="#adb5bd"),
     "dark": dict(BG="#2b2b2b", GRID="#3a3a3a", TXT="#d0d0d0", UP="#e8343a", DOWN="#2fb34a",
                  EMA20_C="#3b5bdb", EMA60_C="#c9a089", VP_C="rgba(140,140,140,0.35)", VOL_C="#2f8fe0",
+                 VP_IN_C="rgba(170,170,170,0.55)", VA_FILL="rgba(245,159,0,0.10)", VA_C="#ffa94d", POC_C="#da77f2",
                  K_C="#f0b429", D_C="#4dabf7", DIF_C="#4dabf7", DEA_C="#f0b429", REF_C="#6a6a6a"),
 }
 WARMUP_DAYS = 200   # 多抓的日曆天數，讓 60EMA 在顯示區間開頭已收斂
@@ -61,6 +64,22 @@ def volume_profile(df: pd.DataFrame, bins: int = 32) -> pd.DataFrame:
     return pd.DataFrame({"price": (edges[:-1] + edges[1:]) / 2, "volume": vol, "h": np.diff(edges)})
 
 
+def value_area(vp: pd.DataFrame, va_pct: float = 70.0) -> tuple[float, float, float, int, int]:
+    """
+    由 volume_profile() 的分價量算價值區：從 POC 格往上下擴張（每步納入量較大的相鄰格），
+    直到涵蓋 va_pct% 成交量（演算法與 indicators.volume_profile_levels 相同，格子則用圖上畫的那幾格，
+    所以標示線會剛好對齊灰色橫條）。回傳 (POC, VAL, VAH, 下緣格, 上緣格)；沒有成交量時全為 NaN／-1。
+    """
+    from indicators import _value_area
+
+    vol = vp["volume"].to_numpy(dtype=float)
+    if vol.sum() <= 0:
+        return np.nan, np.nan, np.nan, -1, -1
+    p, dn, up = _value_area(vol, va_pct)
+    price, h = vp["price"].to_numpy(), vp["h"].to_numpy()
+    return float(price[p]), float(price[dn] - h[dn] / 2), float(price[up] + h[up] / 2), dn, up
+
+
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """在完整日線上計算 EMA20/60、KD(9,3,3)、MACD(12,26,9)，讓顯示區間開頭的指標已暖機。"""
     from indicators import tw_kd
@@ -87,12 +106,14 @@ def _panel_label(fig: go.Figure, row: int, parts: list[tuple[str, str]]) -> None
 
 def make_kline_figure(df: pd.DataFrame, title: str = "", months: int = 3,
                       vol_updown: bool = False, panels: tuple[str, ...] | list[str] = (),
-                      height: int | None = None, theme: str = "light") -> go.Figure:
+                      height: int | None = None, theme: str = "light",
+                      show_value_area: bool = True, va_pct: float = 70.0) -> go.Figure:
     """
     df：open/high/low/close/volume(股)。指標用全部資料計算，只顯示最近 months 個月。
     panels：成交量下方要加的副圖，可含 "kd"、"macd"（依給定順序）。
     height：預設主圖＋量 640px，每多一個副圖加 150px。
     theme："light"（白底，預設）或 "dark"（券商 App 暗色）。
+    show_value_area：以顯示區間的分價量標出價值區（VAL～VAH 色帶、POC 線），va_pct 為涵蓋成交量比例。
     """
     if theme not in THEMES:
         raise ValueError(f"不支援的主題：{theme}")
@@ -111,6 +132,8 @@ def make_kline_figure(df: pd.DataFrame, title: str = "", months: int = 3,
         raise ValueError("顯示區間資料不足")
     x = v.index.strftime("%m/%d")               # 類別軸，自動跳過休市日
     vp = volume_profile(v)
+    poc, val, vah, va_dn, va_up = value_area(vp, va_pct) if show_value_area else (np.nan,) * 3 + (-1, -1)
+    has_va = poc == poc
 
     last = v.iloc[-1]
     prev = df["close"].iloc[-2]
@@ -131,11 +154,25 @@ def make_kline_figure(df: pd.DataFrame, title: str = "", months: int = 3,
     # 分價量：用 layer="below" 的矩形畫在K棒後面（覆疊軸的 trace 一定蓋在K棒上面，所以不用 Bar）。
     # x 用 paper 座標（0＝主圖左緣），最大量約佔 80% 寬度。
     vmax = vp.volume.max() or 1
-    for p, vol, h in vp[["price", "volume", "h"]].itertuples(index=False):
+    for i, (p, vol, h) in enumerate(vp[["price", "volume", "h"]].itertuples(index=False)):
         if vol <= 0:
             continue
-        fig.add_shape(type="rect", xref="paper", yref="y", layer="below", line_width=0, fillcolor=pal['VP_C'],
+        color = pal['VP_IN_C'] if va_dn <= i <= va_up else pal['VP_C']      # 價值區內的橫條加深
+        fig.add_shape(type="rect", xref="paper", yref="y", layer="below", line_width=0, fillcolor=color,
                       x0=0, x1=0.8 * vol / vmax, y0=p - h * 0.4, y1=p + h * 0.4)
+
+    # 價值區：VAL～VAH 淡色帶＋虛線，POC 實線；標籤放左緣（分價量那側）
+    if has_va:
+        fig.add_shape(type="rect", xref="x domain", yref="y", layer="below", line_width=0,
+                      fillcolor=pal['VA_FILL'], x0=0, x1=1, y0=val, y1=vah)
+        for y, name, c, dash, anchor in ((vah, "VAH", pal['VA_C'], "dash", "bottom"),
+                                         (poc, "POC", pal['POC_C'], "solid", "middle"),
+                                         (val, "VAL", pal['VA_C'], "dash", "top")):
+            fig.add_shape(type="line", xref="x domain", yref="y", layer="below", x0=0, x1=1, y0=y, y1=y,
+                          line=dict(color=c, width=1.2, dash=dash))
+            fig.add_annotation(xref="x domain", yref="y", x=0.003, y=y, text=f"{name} {y:,.2f}",
+                               showarrow=False, xanchor="left", yanchor=anchor,
+                               font=dict(color=c, size=11), bgcolor=pal['BG'], opacity=0.9)
 
     fig.add_trace(go.Candlestick(x=x, open=v.open, high=v.high, low=v.low, close=v.close,
                                  increasing=dict(line=dict(color=pal['UP'], width=1), fillcolor=pal['UP']),
@@ -187,6 +224,10 @@ def make_kline_figure(df: pd.DataFrame, title: str = "", months: int = 3,
             f"<span style='color:{pal['EMA20_C']}'>20EMA {last.ema20:.2f}</span>   "
             f"<span style='color:{pal['EMA60_C']}'>60EMA {last.ema60:.2f}</span>   "
             f"<span style='color:{pal['TXT']}'>量 {last.volume:,.0f} 張</span>")
+    if has_va:
+        head += (f"   <span style='color:{pal['VA_C']}'>VAH {vah:,.2f}</span>"
+                 f"   <span style='color:{pal['POC_C']}'>POC {poc:,.2f}</span>"
+                 f"   <span style='color:{pal['VA_C']}'>VAL {val:,.2f}</span>")
 
     common = dict(gridcolor=pal['GRID'], zeroline=False)
     fig.update_xaxes(type="category", rangeslider_visible=False, nticks=6, **common)
@@ -215,13 +256,14 @@ if __name__ == "__main__":
     ap.add_argument("--dark", action="store_true", help="暗色主題")
     ap.add_argument("--kd", action="store_true", help="加 KD 副圖")
     ap.add_argument("--macd", action="store_true", help="加 MACD 副圖")
+    ap.add_argument("--no-va", action="store_true", help="不標示價值區（VAH/VAL/POC）")
     a = ap.parse_args()
     if a.token:
         os.environ["FINMIND_API_TOKEN"] = a.token
     data = fetch_daily(a.stock_id, a.months)
     panels = [p for p, on in (("kd", a.kd), ("macd", a.macd)) if on]
     f = make_kline_figure(data, f"{a.name} {a.stock_id}".strip(), a.months, a.vol_updown, panels,
-                          theme="dark" if a.dark else "light")
+                          theme="dark" if a.dark else "light", show_value_area=not a.no_va)
     out = f"{a.stock_id}_kline.html"
     f.write_html(out, include_plotlyjs="cdn")
     print("saved", out)

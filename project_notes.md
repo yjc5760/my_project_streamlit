@@ -108,13 +108,20 @@
    - `mcp_server.py` 之 `my_stock_103` 工具新增對應參數支援。
 5. **單元測試完備**：
    - 新增 `tests/test_volume_profile.py` 涵蓋手算標竿、守恆性、極端值與滾動回測計算一致性；全量 125 項測試全數 PASS。
+6. **日K線整合價值區（VAL / VAH）與 POC 標示 (`kline_chart.py`, `views/single_stock.py`)**：
+   - `kline_chart.py` 實作 `value_area()`，依畫面分價量格線精準對齊計算 70% 價值區與 POC。
+   - 主圖以半透明橙色色帶標註價值區範圍（VAL～VAH 虛線），以紫色水平線標註 POC；價值區內的分價量以較深灰色對比顯示。
+   - 圖表標題列即時顯示 VAH、POC、VAL 數值；支援 CLI `--no-va` 與函式參數 `show_value_area` 開關。
+   - Streamlit 個股「日K線」分頁加入「標示價值區 VAH／VAL」切換開關，說明文字同步更新。
+   - 新增 `tests/test_kline_chart.py` 之價值區覆蓋率與圖表標記單元測試；全套 127 項測試全數 PASS。
 
 ### 下一步
 - 執行實際台股歷史數據回測，對照不同 POC 參數與版本對策略勝率、報酬與最大回撤的表現。
-- 評估是否將 POC 與價值區（VAL / VAH）水平線直接整合繪製至 `kline_chart.py` 日K圖中。
+- 觀察 Streamlit Cloud 部署後「日K線」價值區標記與 KD/MACD 交互體驗。
 
 ### 踩坑
 - 長期歷史回測若對每個交易日重複做區間截取與分性格計算效能較差；改用 2D 矩陣 `np.cumsum` 滑動視窗相減，運算效率顯著提升，並需注意相減浮點極小殘差之過濾歸零。
+- 日K線分價量為圖面 bins 格線，價值區標示線需精確取用該格邊界（`price ± h/2`），方能與背景灰色分價橫條完全貼齊。
 
 
 
