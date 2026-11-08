@@ -24,7 +24,15 @@ def _describe_103(p: dict) -> str:
 6.  月線 < 季線（空頭排列）
 7.  日K > 日D
 8.  今日成交張數 > {p['vol_ratio']} × 昨日成交張數
-"""
+""" + _describe_poc(p)
+
+
+def _describe_poc(p: dict) -> str:
+    if not p.get('poc_filter'):
+        return "\n（POC 加篩未開啟；結果表仍附 POC 與價值區供參考）\n"
+    extra = "，或落在價值區內且高於 POC" if p.get('poc_allow_above', True) else ""
+    return (f"9.  收盤距 POC ±{p.get('poc_tol', 3.0)}% 以內{extra}"
+            f"（成交量分佈回看 {p.get('poc_lookback', 125)} 個交易日）\n")
 
 
 def _plot_103_margins(df: pd.DataFrame, p: dict):

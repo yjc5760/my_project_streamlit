@@ -11,6 +11,10 @@
     .venv-mcp\\Scripts\\python backtest_103.py compare                # 比對兩個來源重疊的股票
     .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo
 
+    # 成交量分佈（POC）：每次 run 都會附「POC 比較」（summary.json、poc_compare.csv）
+    .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --poc-lookback 250   # 改看 52 週
+    .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --poc-filter         # 正式交易也加第 9 條件
+
 設計：
 - 訊號：第 t 天收盤後依 8 個條件選出；第 t+1 天開盤買進。開盤即漲停（≥ 昨收 × 1.095）視為買不到。
 - 報酬用還原價（除權息、面額變更、減資）計算；訊號本身用原始價（和實際選股時看到的一致）。
@@ -122,10 +126,23 @@ def conditions_103(df: pd.DataFrame, p) -> pd.DataFrame:
     out["c6_ma20_lt_ma60"] = (ma20 < ma60) if p.require_ma20_lt_ma60 else True
     out["c7_dk_gt_dd"] = (out["day_k"] > out["day_d"]) if p.require_dk_gt_dd else True
     out["c8_vol_up"] = v > p.vol_ratio * prev_v
+    # 9.（選用）成交量分佈：與 evaluate_103 相同（回看含當天 poc_lookback 根、對數價格格）
+    from indicators import poc_condition, rolling_volume_profile
+    N = getattr(p, "poc_lookback", 125)
+    poc, val, vah = rolling_volume_profile(d["high"], d["low"], v, N,
+                                           getattr(p, "poc_bin_pct", 1.0), getattr(p, "poc_va_pct", 70.0))
+    out["poc"], out["val"], out["vah"] = poc, val, vah
+    out["poc_dist"] = (c / out["poc"] - 1) * 100
+    lo_n = d["low"].rolling(N, min_periods=1).min()
+    hi_n = d["high"].rolling(N, min_periods=1).max()
+    out["poc_pos"] = (out["poc"] - lo_n) / (hi_n - lo_n)                 # POC 在回看區間的位置：0＝最低、1＝最高
+    out["c9_poc"] = poc_condition(c.to_numpy(), poc, vah, getattr(p, "poc_tol", 3.0),
+                                  getattr(p, "poc_allow_above", True))
     enough = pd.Series(np.arange(len(d)) >= 60, index=d.index)          # 和 evaluate_103 一樣至少 61 根
-    cond = [k for k in out.columns if k.startswith("c")]
+    cond = COND_KEYS + ["c9_poc"]
     out[cond] = out[cond].fillna(False).astype(bool) & enough.to_numpy()[:, None]
-    out["signal"] = out[cond].all(axis=1)
+    keys = COND_KEYS + (["c9_poc"] if getattr(p, "poc_filter", False) else [])
+    out["signal"] = out[keys].all(axis=1)
     return out
 
 
@@ -420,10 +437,30 @@ def yahoo_taint(adj_close: pd.Series, skip_first: int = 5, days: int = TAINT_DAY
     return out
 
 
+POC_CORE = ["c4_week_k", "c5_week_k_up", "c7_dk_gt_dd", "c8_vol_up"]   # 103 核心：週K低檔向上、日K>日D、量增
+
+
+def poc_versions(cond: pd.DataFrame) -> dict[str, np.ndarray]:
+    """POC 比較用的各版本訊號（每個元素：該日收盤後是否出訊號）。"""
+    g = lambda k: cond[k].to_numpy(bool)
+    all8 = np.logical_and.reduce([g(k) for k in COND_KEYS])
+    core = np.logical_and.reduce([g(k) for k in POC_CORE])
+    c9 = g("c9_poc")
+    low = (cond["poc_pos"].to_numpy() <= 1 / 3)
+    return {
+        "103 原始 8 條件": all8,
+        "103 + POC": all8 & c9,
+        "103 核心（無 POC）": core,
+        "POC + 103 核心": core & c9,
+        "POC + 103 核心 + POC在低檔": core & c9 & low,
+        "POC 單獨": c9,
+    }
+
+
 def run(start: str, end: str | None = None, source: str = "finmind",
-        codes: set[str] | None = None, tag: str = "") -> dict:
+        codes: set[str] | None = None, tag: str = "", p=None) -> dict:
     from local_screener import Screen103Params
-    p = Screen103Params()
+    p = p or Screen103Params()
     folder = PRICES_YAHOO if source == "yahoo" else PRICES
     out_dir = OUT / (source + tag)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -432,6 +469,7 @@ def run(start: str, end: str | None = None, source: str = "finmind",
     t_start, t_end = pd.Timestamp(start), pd.Timestamp(end) if end else pd.Timestamp.max
 
     trades, bench_parts, ablation_rows = [], [], []
+    poc_rows: dict[str, list] = {}
     n_stock = n_skip_limit = n_taint = n_taint_stock = 0
     for f in sorted(folder.glob("*.csv.gz")):
         code = f.name[:4]
@@ -459,6 +497,16 @@ def run(start: str, end: str | None = None, source: str = "finmind",
             fwd[taint] = np.nan
             b[H] = fwd
         bench_parts.append(pd.DataFrame({f"b{H}": b[H] for H in b}, index=dates))
+        # POC 比較：各版本訊號 → 隔日開盤進場、持有 5／10／20 日（含成本；開盤漲停、疑似錯誤資料剔除）
+        in_rng = (dates >= t_start) & (dates <= t_end)
+        tradable = np.zeros(len(dates), bool)
+        tradable[:-1] = ro[1:] < rc[:-1] * LIMIT_UP_OPEN
+        base_ok = in_rng & tradable & ~taint
+        for name, m in poc_versions(cond).items():
+            ix = np.flatnonzero(m & base_ok)
+            if len(ix):
+                poc_rows.setdefault(name, []).append(pd.DataFrame(
+                    {"代碼": code, "訊號日": dates[ix], "r5": b[5][ix], "r10": b[10][ix], "r20": b[20][ix]}))
         # 條件拆解：拿掉某一條件時的訊號
         cm = cond[COND_KEYS].to_numpy()
         for drop in [None] + COND_KEYS:
@@ -554,10 +602,44 @@ def run(start: str, end: str | None = None, source: str = "finmind",
         abl[label] = {"訊號數": int(len(g)), **{k: v for k, v in _stats(r10).items() if k in ("勝率(%)", "平均(%)", "中位數(%)")},
                       "10日超額平均(%)": round(float((r10[ok] - bm10[ok]).mean() * 100), 2) if ok.any() else None}
     summary["條件拆解(持有10日)"] = abl
+    summary["POC 比較"] = poc_compare(poc_rows, B, out_dir)
     # 投組模擬：每筆訊號等權重、同時持有不限檔數；沒有部位的日子報酬 0
     summary["投組模擬"] = {name: portfolio(T, name) for name in ("持有10日", "停損8%＋持有20日")}
     json.dump(summary, open(out_dir / "summary.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=str)
     return summary
+
+
+def poc_compare(poc_rows: dict, B: pd.DataFrame, out_dir: Path) -> dict:
+    """各版本：訊號數、持有 5／10／20 日的勝率與報酬，以及相對同日全市場的超額報酬。"""
+    res, flat = {}, []
+    order = ["103 原始 8 條件", "103 + POC", "103 核心（無 POC）", "POC + 103 核心",
+             "POC + 103 核心 + POC在低檔", "POC 單獨"]
+    for name in order:
+        parts = poc_rows.get(name)
+        if not parts:
+            res[name] = {"訊號數": 0}
+            continue
+        g = pd.concat(parts, ignore_index=True)
+        row = {"訊號數": int(len(g)), "股票數": int(g["代碼"].nunique())}
+        bm = B.reindex(g["訊號日"])
+        for H in (5, 10, 20):
+            r = g[f"r{H}"].to_numpy(); b = bm[f"b{H}"].to_numpy()
+            ok = ~np.isnan(r) & ~np.isnan(b)
+            st = _stats(r)
+            row[f"{H}日勝率(%)"] = st.get("勝率(%)")
+            row[f"{H}日平均(%)"] = st.get("平均(%)")
+            row[f"{H}日中位數(%)"] = st.get("中位數(%)")
+            row[f"{H}日超額平均(%)"] = round(float((r[ok] - b[ok]).mean() * 100), 2) if ok.any() else None
+            row[f"{H}日贏過全市場(%)"] = round(float((r[ok] > b[ok]).mean() * 100), 1) if ok.any() else None
+        g["年"] = pd.to_datetime(g["訊號日"]).dt.year
+        row["逐年10日超額平均(%)"] = {
+            int(y): round(float(np.nanmean(gg["r10"].to_numpy() - B.reindex(gg["訊號日"])["b10"].to_numpy()) * 100), 2)
+            for y, gg in g.groupby("年")}
+        res[name] = row
+        flat.append({"版本": name, **{k: v for k, v in row.items() if not isinstance(v, dict)}})
+    if flat:
+        pd.DataFrame(flat).to_csv(out_dir / "poc_compare.csv", index=False, encoding="utf-8-sig")
+    return res
 
 
 def portfolio(T: pd.DataFrame, rule: str) -> dict:
@@ -598,6 +680,10 @@ def main():
     r.add_argument("--end", default=None)
     r.add_argument("--source", choices=["finmind", "yahoo"], default="finmind")
     r.add_argument("--overlap", action="store_true", help="只跑 FinMind 也有抓到的股票（用來比對兩個來源的回測結果）")
+    r.add_argument("--poc-filter", action="store_true", help="正式交易也加上第 9 條件（收盤位於 POC 附近）")
+    r.add_argument("--poc-lookback", type=int, default=125, help="成交量分佈回看交易日數（125≈26週、250≈52週）")
+    r.add_argument("--poc-tol", type=float, default=3.0, help="收盤距 POC 容許範圍（%%）")
+    r.add_argument("--no-poc-above", action="store_true", help="「價值區內且高於 POC」不算符合")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch_yahoo(a.start) if a.source == "yahoo" else fetch_all(a.start)
@@ -611,8 +697,16 @@ def main():
     else:
         codes = {f.name[:4] for f in PRICES.glob("*.csv.gz") if f.stat().st_size > 10} if a.overlap else None
         tag = "_overlap" if a.overlap else ""
-        s = run(a.start, a.end, a.source, codes=codes, tag=tag)
+        from local_screener import Screen103Params
+        p = Screen103Params(poc_filter=a.poc_filter, poc_lookback=a.poc_lookback, poc_tol=a.poc_tol,
+                            poc_allow_above=not a.no_poc_above)
+        s = run(a.start, a.end, a.source, codes=codes, tag=tag, p=p)
         print(json.dumps({k: s[k] for k in ("資料來源", "期間", "股票池", "訊號數", "可交易筆數")}, ensure_ascii=False))
+        if s.get("POC 比較"):
+            cols = ["訊號數", "10日勝率(%)", "10日平均(%)", "10日超額平均(%)", "20日勝率(%)", "20日平均(%)", "20日超額平均(%)"]
+            tbl = pd.DataFrame({k: {c: v.get(c) for c in cols} for k, v in s["POC 比較"].items()}).T
+            print("\nPOC 比較（隔日開盤進場、含成本；超額＝減去同日全市場平均）：")
+            print(tbl.to_string())
         print(f"結果：{OUT / (a.source + tag)}")
 
 

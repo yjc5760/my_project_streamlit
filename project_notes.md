@@ -89,3 +89,32 @@
 - KD/MACD 技術指標若直接在裁切後的區間計算會因初始暖機不足失真；必須在完整歷史日線上暖機計算完畢後再切片。
 
 
+## 2026-11-08 收工
+
+### 完成事項
+1. **成交量分佈（Volume Profile）與 POC/價值區演算法 (`indicators.py`)**：
+   - 實作對數格線分割 (`_vp_edges`) 與日K等權分配矩陣 (`_vp_matrix`)。
+   - 實作由 POC 往上下雙向尋優擴張的 70% 價值區演算法 (`_value_area`，產出 POC、VAL、VAH)。
+   - 提供即時選股用之 `volume_profile_levels` 與向量化累積回測用之 `rolling_volume_profile`。
+   - 實作選股103 第 9 條件 `poc_condition`（收盤距 POC ±3% 內，或位於價值區內且 ≥ POC）。
+2. **選股103 參數與結果欄位擴充 (`local_screener.py`)**：
+   - `Screen103Params` 增列 `poc_filter`、`poc_lookback`（預設 125 日）、`poc_tol`、`poc_allow_above` 等欄位。
+   - 不論加篩是否啟用，結果明細表一律計算並輸出 POC、價值區下緣、價值區上緣及距 POC(%)。
+3. **回測系統支援 POC 策略與多版本對照 (`backtest_103.py`)**：
+   - 整合第 9 條件，並提供 `poc_versions` 交叉評估（103 原始 8 條件、103+POC、103 核心、POC+103 核心、POC 在低檔等組合）。
+4. **Streamlit UI 與 MCP 介面同步**：
+   - `views/sidebar.py` 增設 POC 加篩設定元件（開關、3/6/12 個月區間選單、容許範圍 slider）。
+   - `views/screen103.py` 說明文字依參數動態顯示。
+   - `mcp_server.py` 之 `my_stock_103` 工具新增對應參數支援。
+5. **單元測試完備**：
+   - 新增 `tests/test_volume_profile.py` 涵蓋手算標竿、守恆性、極端值與滾動回測計算一致性；全量 125 項測試全數 PASS。
+
+### 下一步
+- 執行實際台股歷史數據回測，對照不同 POC 參數與版本對策略勝率、報酬與最大回撤的表現。
+- 評估是否將 POC 與價值區（VAL / VAH）水平線直接整合繪製至 `kline_chart.py` 日K圖中。
+
+### 踩坑
+- 長期歷史回測若對每個交易日重複做區間截取與分性格計算效能較差；改用 2D 矩陣 `np.cumsum` 滑動視窗相減，運算效率顯著提升，並需注意相減浮點極小殘差之過濾歸零。
+
+
+

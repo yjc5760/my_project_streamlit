@@ -41,7 +41,7 @@ import pandas as pd
 import requests
 
 import finmind_client
-from indicators import tw_kd  # noqa: F401  （台灣遞迴 KD，與 stock_analyzer 共用）
+from indicators import poc_condition, tw_kd, volume_profile_levels  # noqa: F401  （台灣遞迴 KD，與 stock_analyzer 共用）
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -78,6 +78,13 @@ class Screen103Params:
     vol_ratio: float = 1.3           # 8. 今日量 > vol_ratio × 昨日量
     kd_period: int = 9               # KD 參數
     history_days: int = 420          # 細篩抓多少日曆天的日線（週KD 收斂需要足夠長度）
+    # 9.（選用）成交量分佈：收盤位於 POC 附近。POC/VAL/VAH 一律計算並輸出，poc_filter=True 才當篩選條件
+    poc_filter: bool = False
+    poc_lookback: int = 125          # 回看交易日數（125 ≈ 26 週、250 ≈ 52 週；不足時用現有日線）
+    poc_tol: float = 3.0             # |收盤 / POC − 1| ≤ poc_tol %
+    poc_allow_above: bool = True     # 收盤落在價值區內且 ≥ POC 也算符合
+    poc_bin_pct: float = 1.0         # 價格格距：對數格，每格約 poc_bin_pct %（格線固定，回測可逐日重現）
+    poc_va_pct: float = 70.0         # 價值區涵蓋成交量比例
 
 
 @dataclass
@@ -478,9 +485,19 @@ def evaluate_103(daily: pd.DataFrame, p: Screen103Params, check_vol_up: bool = F
     vol = d["volume"]
     out["hist_vol_ratio"] = vol.iloc[-1] / vol.iloc[-2] if vol.iloc[-2] > 0 else np.inf
     out["c8_vol_up"] = bool(out["hist_vol_ratio"] > p.vol_ratio)
+
+    win = d.iloc[-p.poc_lookback:]
+    poc, val, vah = volume_profile_levels(win["high"], win["low"], win["volume"],
+                                          bin_pct=p.poc_bin_pct, va_pct=p.poc_va_pct)
+    out.update({"poc": poc, "val": val, "vah": vah,
+                "poc_dist": (t / poc - 1) * 100 if poc == poc and poc > 0 else np.nan})
+    out["c9_poc"] = poc_condition(t, poc, vah, p.poc_tol, p.poc_allow_above)
+
     keys = ["c3_ma60_dev", "c4_week_k", "c5_week_k_up", "c6_ma20_lt_ma60", "c7_dk_gt_dd"]
     if check_vol_up:
         keys.append("c8_vol_up")
+    if p.poc_filter:
+        keys.append("c9_poc")
     out["match"] = all(out[c] for c in keys)
     return out
 
@@ -588,6 +605,10 @@ def screen_103(trade_date=None, params: Screen103Params | None = None, source: s
             "週K變化": (hit["week_k"] - hit["week_k_prev"]).round(2),
             "月季線差(%)": ((hit["ma20"] / hit["ma60"] - 1) * 100).round(2),
             "量比": (hit["vol_lots"] / hit["prev_vol_lots"]).round(2),
+            "POC": hit["poc"].round(2),
+            "價值區下緣": hit["val"].round(2),
+            "價值區上緣": hit["vah"].round(2),
+            "距POC(%)": hit["poc_dist"].round(2),
         }).reset_index(drop=True)
     print(f"[103] 符合全部條件：{len(matches)} 檔")
     return ScreenResult(matches, detail, d0, d1, src, len(mkt), errors, notes, histories)

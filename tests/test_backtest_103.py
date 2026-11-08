@@ -18,8 +18,22 @@ def test_conditions_match_evaluate_103(seed):
         row = cond.iloc[t]
         for k in ("ma60_dev", "day_k", "day_d", "week_k", "week_k_prev"):
             assert row[k] == pytest.approx(ev[k], abs=1e-9), (seed, t, k)
-        for k in ("c3_ma60_dev", "c4_week_k", "c5_week_k_up", "c6_ma20_lt_ma60", "c7_dk_gt_dd", "c8_vol_up"):
+        for k in ("c3_ma60_dev", "c4_week_k", "c5_week_k_up", "c6_ma20_lt_ma60", "c7_dk_gt_dd", "c8_vol_up",
+                  "c9_poc"):
             assert bool(row[k]) == ev[k], (seed, t, k)
+        for k in ("poc", "val", "vah", "poc_dist"):
+            assert row[k] == pytest.approx(ev[k], rel=1e-12), (seed, t, k)
+
+
+def test_poc_filter_only_affects_signal_when_enabled():
+    df = make_ohlcv(n=260, start="2025-01-02", seed=5, trend=0.05)
+    off = bt.conditions_103(df, Screen103Params())
+    on = bt.conditions_103(df, Screen103Params(poc_filter=True))
+    assert (off["c9_poc"] == on["c9_poc"]).all()
+    assert (on["signal"] == (off["signal"] & off["c9_poc"])).all()
+    v = bt.poc_versions(off)
+    assert (v["103 + POC"] == (v["103 原始 8 條件"] & v["POC 單獨"])).all()
+    assert not (v["POC + 103 核心 + POC在低檔"] & ~v["POC + 103 核心"]).any()
 
 
 def test_red_k_and_volume_conditions():

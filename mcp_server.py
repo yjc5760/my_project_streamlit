@@ -215,6 +215,10 @@ async def my_stock_103(
     ma60_dev_max: float = 5.0,
     wk_max: float = 50.0,
     vol_ratio: float = 1.3,
+    poc_filter: bool = False,
+    poc_lookback: int = 125,
+    poc_tol: float = 3.0,
+    poc_allow_above: bool = True,
 ) -> dict:
     """我的選股103（本機計算，等同 Goodinfo 我的選股103 的 8 個條件）。
 
@@ -230,10 +234,16 @@ async def my_stock_103(
         ma60_dev_max: 季線乖離上限（%）。
         wk_max: 週K值上限。
         vol_ratio: 量增倍數（今日量 / 昨日量）。
+        poc_filter: 是否加上第 9 條件「收盤位於 POC 附近」（成交量分佈）。不論開關，結果都會附 POC、價值區上下緣與距 POC %。
+        poc_lookback: 成交量分佈回看交易日數（125 ≈ 26 週、250 ≈ 52 週）。
+        poc_tol: 收盤距 POC 容許範圍（%）。
+        poc_allow_above: 收盤落在價值區內且 ≥ POC 也算符合。
     """
     params = asdict(Screen103Params(
         red_k_min=red_k_min, red_k_max=red_k_max, red_k_base=red_k_base, vol_min=float(vol_min),
         ma60_dev_min=ma60_dev_min, ma60_dev_max=ma60_dev_max, wk_max=float(wk_max), vol_ratio=vol_ratio,
+        poc_filter=poc_filter, poc_lookback=int(poc_lookback), poc_tol=float(poc_tol),
+        poc_allow_above=poc_allow_above,
     ))
     return await _in_thread(_run_103, params)
 
