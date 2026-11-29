@@ -2,6 +2,7 @@
 各功能頁共用：快取包裝（失敗不快取、盤中／盤後動態 TTL）、上次成功結果、錯誤提示、個股圖表元件。
 """
 import time
+from functools import partial
 
 import pandas as pd
 import plotly.io as pio
@@ -11,7 +12,7 @@ import services
 from concentration_1day import fetch_stock_concentration_data
 from financial_snapshot import run_financial_snapshot
 from market_calendar import is_trading_hours
-from scrape_utils import ScrapeError
+from scrape_utils import ScrapeError, lkg_key, lkg_save
 from stock_analyzer import AnalysisError, analyze_stock, build_chart, fetch_price_history
 from stock_information_plot import plot_stock_major_shareholders, plot_stock_revenue_trend
 from yahoo_scraper import scrape_yahoo_stock_rankings
@@ -92,10 +93,23 @@ def _batch_kd_analyze(
 # 外層包裝再轉回原本的 None / 錯誤 dict，讓既有的顯示邏輯不用改。
 # --------------------------------------------------------------------------------
 # 快取期限由 time_bucket 參數控制（盤中／盤後區段長度不同）；decorator 的 ttl 只負責清掉過期的舊區段。
+#
+# 「上次成功結果」在這些快取函式裡存檔（_save_lkg）：只有快取未命中、真的重新抓到資料時才寫檔。
+# 原本是外層每次畫面重跑都存一次——連切換下拉選單也會把同一份結果重寫進 .cache/last_good/，
+# 存檔時間也因此不是真正的抓取時間。
+def _save_lkg(key: str, data):
+    lkg_save(key, data)
+    return data
+
+
+def _yahoo_lkg_key(url: str) -> str:
+    return f"yahoo_rank_{'otc' if url.endswith('TWO') else 'listed'}"
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _screen_103_by_bucket(params: dict, bucket: str) -> dict:
     """我的選股103（本機計算）。ScreenerError 直接往外拋，不會被快取。"""
-    return services.run_screen_103(params)
+    return _save_lkg(lkg_key("screen103", params), services.run_screen_103(params))
 
 def _cached_screen_103(params: dict) -> dict:
     return _screen_103_by_bucket(params, time_bucket(1800, 3600))       # 盤中30分鐘；盤後1小時
@@ -103,21 +117,21 @@ def _cached_screen_103(params: dict) -> dict:
 @st.cache_data(ttl=21600, show_spinner=False)
 def _screen_revenue_by_bucket(params: dict, bucket: str) -> dict:
     """月營收選股（本機計算）。ScreenerError 直接往外拋，不會被快取。"""
-    return services.run_screen_revenue(params)
+    return _save_lkg(lkg_key("screen_revenue", params), services.run_screen_revenue(params))
 
 def _cached_screen_revenue(params: dict) -> dict:
     return _screen_revenue_by_bucket(params, time_bucket(1800, 21600))  # 盤中30分鐘；盤後6小時
 
 @st.cache_data(ttl=3600)
 def _concentration_by_bucket(bucket: str):
-    return fetch_stock_concentration_data()          # ScrapeError 往外拋，不進快取
+    return _save_lkg("concentration", fetch_stock_concentration_data())   # ScrapeError 往外拋，不進快取
 
 def _cached_fetch_concentration_data():
     return _concentration_by_bucket(time_bucket(300, 3600))             # 盤中5分鐘；盤後1小時
 
 @st.cache_data(ttl=300)
 def _yahoo_rankings_by_bucket(url, bucket: str):
-    return scrape_yahoo_stock_rankings(url)          # ScrapeError 往外拋，不進快取
+    return _save_lkg(_yahoo_lkg_key(url), scrape_yahoo_stock_rankings(url))  # ScrapeError 往外拋，不進快取
 
 def _cached_scrape_yahoo_rankings(url):
     return _yahoo_rankings_by_bucket(url, time_bucket(60, 300))          # 盤中1分鐘；盤後5分鐘
@@ -142,7 +156,8 @@ def _cached_chart_json(stock_id: str, price_data: pd.DataFrame | None = None) ->
 # --------------------------------------------------------------------------------
 # 上次成功結果（last-known-good）：抓取成功就存一份；失敗時改顯示上次結果並標註時間
 # --------------------------------------------------------------------------------
-_with_lkg = services.with_lkg   # 回傳 (data, stale)；stale 為 None 表示是最新資料
+# 回傳 (data, stale)；stale 為 None 表示是最新資料。存檔已移到上面的快取函式內，這裡只負責失敗時讀回。
+_with_lkg = partial(services.with_lkg, save=False)
 
 
 def _show_stale(label: str, stale) -> None:
@@ -162,9 +177,8 @@ def cached_fetch_concentration_data():
     return data
 
 def cached_scrape_yahoo_rankings(url):
-    market = "otc" if url.endswith("TWO") else "listed"
     try:
-        data, stale = _with_lkg(f"yahoo_rank_{market}", _cached_scrape_yahoo_rankings, url)
+        data, stale = _with_lkg(_yahoo_lkg_key(url), _cached_scrape_yahoo_rankings, url)
     except ScrapeError as e:
         st.error(f"❌ Yahoo 排行榜抓取失敗：{e}")
         return None
@@ -275,11 +289,13 @@ def render_stock_chart(stock_code: str, stock_name: str, price_data: pd.DataFram
     st.plotly_chart(_fig_from_cache(chart_json), width="stretch", key=key)
 
 
+@st.fragment
 def render_chart_picker(stocks: list[tuple[str, str]], key: str,
                         histories: dict | None = None) -> None:
     """
     以下拉選單挑一檔看技術分析圖。原本每檔一個 expander，所有圖都會先建好；
     改成選了才畫，大幅減少 FinMind 呼叫與記憶體。
+    st.fragment：換一檔股票只重跑這一塊，上方的選股結果、指標分析、統計圖都不重算、不重畫。
     """
     if not stocks:
         return

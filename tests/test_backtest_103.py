@@ -116,3 +116,26 @@ def test_yahoo_taint_marks_window_around_bad_jump():
     assert not t[:89].any()
     assert t[90:211].all()
     assert not t[211:].any()
+
+
+def test_run_parallel_matches_serial(tmp_path, monkeypatch):
+    """run(workers=2)（多行程）與 workers=1 的 summary、trades 必須完全相同。"""
+    import json
+    prices = tmp_path / "prices_yahoo"
+    prices.mkdir()
+    monkeypatch.setattr(bt, "PRICES_YAHOO", prices)
+    monkeypatch.setattr(bt, "CACHE", tmp_path)
+    monkeypatch.setattr(bt, "OUT", tmp_path / "out")
+    for i, code in enumerate(["1101", "2330", "3008", "6488"]):
+        df = make_ohlcv(n=320, start="2025-01-02", seed=10 + i, trend=0.05)
+        df["adj_close"] = df["close"]
+        df.rename_axis("date").reset_index().to_csv(prices / f"{code}.csv.gz", index=False)
+    (prices / "9999.csv.gz").write_bytes(b"")                    # 沒有資料的標記檔：略過
+    p = Screen103Params(vol_min=0, red_k_min=0.0, ma60_dev_min=-50, ma60_dev_max=50, wk_max=100,
+                        require_wk_up=False, require_ma20_lt_ma60=False, require_dk_gt_dd=False, vol_ratio=0.8)
+    s1 = bt.run("2025-01-01", None, "yahoo", tag="_w1", p=p, workers=1)
+    s2 = bt.run("2025-01-01", None, "yahoo", tag="_w2", p=p, workers=2)
+    assert s1["股票池"] == 4 and s1["可交易筆數"] > 20
+    assert json.dumps(s1, ensure_ascii=False, default=str) == json.dumps(s2, ensure_ascii=False, default=str)
+    out = tmp_path / "out"
+    assert (out / "yahoo_w1" / "trades.csv").read_bytes() == (out / "yahoo_w2" / "trades.csv").read_bytes()

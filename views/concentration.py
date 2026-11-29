@@ -9,6 +9,50 @@ from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _drop_no_data, a
                           cached_fetch_concentration_data, render_chart_picker)
 
 
+@st.fragment
+def _render_concentration_bars(viz_df: pd.DataFrame, conc_cols: list, name_col: str) -> None:
+    """個股各週期集中度長條圖。st.fragment：換一檔股票只重畫這一塊，不重跑整頁。"""
+    avail_conc = [c for c in conc_cols if c in viz_df.columns]
+    if not avail_conc:
+        st.warning("找不到集中度欄位。")
+    else:
+        labels_map = {
+            '1日集中度': '1日', '5日集中度': '5日',
+            '10日集中度': '10日', '20日集中度': '20日',
+            '60日集中度': '60日', '120日集中度': '120日'
+        }
+        stock_labels = [
+            f"{row[name_col]}({row['代碼']})"
+            for _, row in viz_df.iterrows()
+        ]
+        selected = st.selectbox("選擇股票", stock_labels, key="conc_bar_select")
+
+        if selected:
+            idx = stock_labels.index(selected)
+            row = viz_df.iloc[idx]
+            vals = [float(row[c]) if pd.notna(row.get(c)) else None for c in avail_conc]
+            x_labels = [labels_map.get(c, c) for c in avail_conc]
+            bar_colors = [
+                UP_COLOR if (v is not None and v > 0) else DOWN_COLOR
+                for v in vals
+            ]
+            fig_bar = go.Figure(go.Bar(
+                x=x_labels,
+                y=vals,
+                marker_color=bar_colors,
+                text=[f"{v:.2f}%" if v is not None else "N/A" for v in vals],
+                textposition='outside'
+            ))
+            fig_bar.add_hline(y=0, line_color="gray", opacity=0.5)
+            fig_bar.update_layout(
+                title=f'{row[name_col]}（{row["代碼"]}）— 各週期籌碼集中度',
+                xaxis_title='時間週期',
+                yaxis_title='集中度 (%)',
+                height=420
+            )
+            st.plotly_chart(fig_bar, width="stretch")
+
+
 def display_concentration_visualization(df: pd.DataFrame):
     """
     整合遠端 service-868047938877 的籌碼集中度視覺化到本地：
@@ -99,45 +143,7 @@ def display_concentration_visualization(df: pd.DataFrame):
 
             # ── 個股集中度長條圖 ─────────────────────────────
             elif tab_type == "bar":
-                avail_conc = [c for c in conc_cols if c in viz_df.columns]
-                if not avail_conc:
-                    st.warning("找不到集中度欄位。")
-                else:
-                    labels_map = {
-                        '1日集中度': '1日', '5日集中度': '5日',
-                        '10日集中度': '10日', '20日集中度': '20日',
-                        '60日集中度': '60日', '120日集中度': '120日'
-                    }
-                    stock_labels = [
-                        f"{row[name_col]}({row['代碼']})"
-                        for _, row in viz_df.iterrows()
-                    ]
-                    selected = st.selectbox("選擇股票", stock_labels, key="conc_bar_select")
-
-                    if selected:
-                        idx = stock_labels.index(selected)
-                        row = viz_df.iloc[idx]
-                        vals = [float(row[c]) if pd.notna(row.get(c)) else None for c in avail_conc]
-                        x_labels = [labels_map.get(c, c) for c in avail_conc]
-                        bar_colors = [
-                            UP_COLOR if (v is not None and v > 0) else DOWN_COLOR
-                            for v in vals
-                        ]
-                        fig_bar = go.Figure(go.Bar(
-                            x=x_labels,
-                            y=vals,
-                            marker_color=bar_colors,
-                            text=[f"{v:.2f}%" if v is not None else "N/A" for v in vals],
-                            textposition='outside'
-                        ))
-                        fig_bar.add_hline(y=0, line_color="gray", opacity=0.5)
-                        fig_bar.update_layout(
-                            title=f'{row[name_col]}（{row["代碼"]}）— 各週期籌碼集中度',
-                            xaxis_title='時間週期',
-                            yaxis_title='集中度 (%)',
-                            height=420
-                        )
-                        st.plotly_chart(fig_bar, width="stretch")
+                _render_concentration_bars(viz_df, conc_cols, name_col)
 
 
 def display_concentration_results():

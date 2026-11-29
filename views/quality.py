@@ -17,15 +17,16 @@ def _fmt_seq(seq, unit="") -> str:
     return " → ".join(f"{v:g}{unit}" for v in seq) if seq else ""
 
 
-def _quality_row(d: dict) -> dict:
-    """quality_screener 的逐檔結果（巢狀 dict）→ 表格一列。"""
+def _quality_row(d: dict, weeks: int = 4) -> dict:
+    """quality_screener 的逐檔結果（巢狀 dict）→ 表格一列。weeks＝大戶觀察週數（holders_rising 的鍵為「N週增減」）。"""
     ma, hd, oc = d.get("③均線") or {}, d.get("①大戶") or {}, d.get("④營現流") or {}
     ttm = list((oc.get("TTM營業現金流(億)") or {}).values())
     return {
         "代碼": d["代碼"], "名稱": d["名稱"], "營收月份": d.get("營收月份"),
         "營收YoY(舊→新,%)": _fmt_seq(d.get("②營收YoY(舊→新)")),
         "收盤": ma.get("收盤"), "MA5": ma.get("MA5"), "MA10": ma.get("MA10"), "MA20": ma.get("MA20"),
-        "大戶持股(%)": hd.get("最新(%)"), "大戶4週增減": hd.get("4週增減"), "大戶8週增減": hd.get("8週增減"),
+        "大戶持股(%)": hd.get("最新(%)"), f"大戶{weeks}週增減": hd.get(f"{weeks}週增減"),
+        "大戶8週增減": hd.get("8週增減"),
         "大戶週增減(舊→新)": _fmt_seq(hd.get("週增減(舊→新)")),
         "TTM營現流(億,舊→新)": _fmt_seq(ttm),
         "未通過": d.get("未通過") or "",
@@ -36,6 +37,7 @@ def display_quality_results():
     st.header("🧪 四條件選股（月營收 → 營收加速 → 均線 → 大戶 → 營業現金流）")
     rev_params = st.session_state.get('params_quality_rev', asdict(RevenueParams(per_company_month=True)))
     q_params = st.session_state.get('params_quality', asdict(QualityParams()))
+    weeks = int(q_params['holder_weeks'])
     try:
         with st.spinner("正在跑月營收母體，再逐關抓日線、大戶週資料與現金流量表（約 1～3 分鐘）..."):
             res = cached_screen_quality(rev_params, q_params)
@@ -67,7 +69,7 @@ def display_quality_results():
 
     if res["matches"]:
         st.success(f"共 {len(res['matches'])} 檔通過全部條件")
-        df = pd.DataFrame([_quality_row(d) for d in res["matches"]]).drop(columns=["未通過"])
+        df = pd.DataFrame([_quality_row(d, weeks) for d in res["matches"]]).drop(columns=["未通過"])
         st.dataframe(df, hide_index=True)
         render_chart_picker([(r["代碼"], r["名稱"]) for r in res["matches"]], key="quality")
     else:
@@ -76,6 +78,6 @@ def display_quality_results():
     rejected = [d for d in res["detail"] if d.get("未通過") and not d["未通過"].startswith("②")]
     if rejected:
         with st.expander(f"過了「營收加速」、但在後面關卡被刷掉的 {len(rejected)} 檔（近乎過關，可留意）"):
-            rdf = pd.DataFrame([_quality_row(d) for d in rejected])
+            rdf = pd.DataFrame([_quality_row(d, weeks) for d in rejected])
             st.dataframe(rdf[["代碼", "名稱", "未通過"] + [c for c in rdf.columns if c not in ("代碼", "名稱", "未通過")]],
                          hide_index=True)

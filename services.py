@@ -44,10 +44,12 @@ def is_common_stock(code) -> bool:
 # ──────────────────────────────────────────────────────────────────────────────
 # 上次成功結果（last-known-good）
 # ──────────────────────────────────────────────────────────────────────────────
-def with_lkg(key: str, fn, *args):
+def with_lkg(key: str, fn, *args, save: bool = True):
     """
     執行 fn(*args)；成功就存檔。抓取失敗（ScrapeError／ScreenerError）時改回傳上次成功結果。
     回傳 (data, stale)：stale 為 None 表示最新資料，否則為 (saved_at, 錯誤)。
+    save=False：不在這裡存檔，由呼叫端在「真的抓到新資料」時自己呼叫 lkg_save
+    （Streamlit 的快取函式內），避免每次畫面重跑都把同一份快取結果重寫一次、存檔時間也跟著失真。
     """
     try:
         data = fn(*args)
@@ -56,7 +58,8 @@ def with_lkg(key: str, fn, *args):
         if old is None:
             raise
         return old[0], (old[1], e)
-    lkg_save(key, data)
+    if save:
+        lkg_save(key, data)
     return data, None
 
 

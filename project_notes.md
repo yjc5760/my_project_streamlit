@@ -125,3 +125,20 @@
 
 
 
+## 2026-11-29 收工（效能優化）
+
+### 完成事項
+1. **Streamlit 互動局部重跑（`st.fragment`）**：`views/common.py::render_chart_picker`（各選股頁底部的個股技術分析圖選單）、`views/single_stock.py::render_kline`（日K線的區間／副圖／上色／價值區開關）、`views/concentration.py::_render_concentration_bars`（個股集中度長條圖選單）改為 fragment。切換這些選項時只重跑該區塊，不再整頁重跑（原本每切一次都會重新批次算指標、重畫所有統計圖）。
+2. **「上次成功結果」只在真的重新抓取時存檔**：存檔移到 `views/common.py` 的快取函式內（`_save_lkg`），`services.with_lkg` 新增 `save=False`。原本每次畫面重跑都把同一份快取結果重寫進 `.cache/last_good/`（有設 Gist 時還要再算一次雜湊），存檔時間也不是真正的抓取時間。MCP Server 沒有快取層，維持原行為（`save=True`）。
+3. **選股103 回測多行程**：`backtest_103.run` 的逐檔迴圈搬成 `_process_stock()`，`run --workers N`（預設自動：核心數 − 1，最多 8）。全市場 1,917 檔在 2 核心環境 98 秒 → 62 秒，核心越多越快；輸出（trades.csv、summary.json、poc_compare.csv）與原版逐位元相同，也和 10/18 既有的 `mcp_output/backtest_103/yahoo/trades.csv` 相同。
+4. **修正**：四條件選股表格的「大戶 N 週增減」欄位原本寫死讀「4週增減」，側邊欄把觀察週數調成 4 以外時整欄空白；改為跟著觀察週數。回測寫 summary.json 改用 `with open`（原本沒關檔）。
+5. **測試**：新增 `tests/test_views_smoke.py`（AppTest 假資料跑籌碼集中度、選股103、個股查詢三頁，驗證 fragment 選單可操作、LKG 只存一次、失敗時讀回）、`test_run_parallel_matches_serial`、`test_with_lkg_save_false_leaves_saving_to_caller`；全套 133 項 PASS。
+
+### 下一步
+- 在本機 `streamlit run streamlit_app.py` 目視確認 fragment 的互動（本次只用 AppTest 驗證，沒有在真實瀏覽器點過）。
+- 用 `run --workers` 跑不同 POC 參數（回看 60／125／250、容許範圍）的回測比較。
+
+### 踩坑
+- 量測後放棄的項目：`tw_kd`、`_value_area` 的迴圈改寫（整體只快約 3%）、指標結果再加一層快取（單檔只要 2 ms）——效益太小，沒有動核心指標程式。
+- 多行程在 Windows 是 spawn：worker 只能依賴傳入的參數（monkeypatch 過的模組變數不會帶過去），所以 `_process_stock` 的資料夾、參數、split／減資表都用引數傳；Linux 也固定用 spawn，避免多執行緒程式 fork 卡死。
+

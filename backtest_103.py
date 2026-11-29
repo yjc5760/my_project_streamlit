@@ -14,6 +14,7 @@
     # 成交量分佈（POC）：每次 run 都會附「POC 比較」（summary.json、poc_compare.csv）
     .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --poc-lookback 250   # 改看 52 週
     .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --poc-filter         # 正式交易也加第 9 條件
+    .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --workers 1          # 不平行（預設自動用多核心，結果相同）
 
 設計：
 - 訊號：第 t 天收盤後依 8 個條件選出；第 t+1 天開盤買進。開盤即漲停（≥ 昨收 × 1.095）視為買不到。
@@ -33,6 +34,7 @@ import sys
 import time
 from dataclasses import asdict
 from datetime import date, timedelta
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -457,8 +459,109 @@ def poc_versions(cond: pd.DataFrame) -> dict[str, np.ndarray]:
     }
 
 
+def _process_stock(code: str, folder: Path, source: str, p, t_start, t_end, split, red):
+    """
+    單一股票的回測（訊號、基準報酬、POC 版本、條件拆解、正式交易）。只依賴傳入的參數，
+    所以可以丟給其他行程執行；回傳的各項由 run() 依股票代碼順序彙總，結果與逐檔依序跑完全相同。
+    資料不足時回傳 None。
+    """
+    raw = load_prices(code, folder)
+    if raw is None or len(raw) < 130:
+        return None
+    trades, bench_parts, ablation_rows = [], [], []
+    poc_rows: dict[str, list] = {}
+    n_skip_limit = n_taint = n_taint_stock = 0
+    cond = conditions_103(raw, p)
+    adj = adjusted_yahoo(raw) if source == "yahoo" else adjusted(raw, _events_for(code, split, red))
+    taint = yahoo_taint(raw["adj_close"]) if source == "yahoo" else np.zeros(len(raw), bool)
+    n_taint_stock += int(taint.any())
+    ao, ac = adj["open"].to_numpy(), adj["close"].to_numpy()
+    rc, ro = raw["close"].to_numpy(), raw["open"].to_numpy()
+    dates = raw.index
+    # 基準：每天收盤後「買全部」→ 隔日開盤進場、持有 N 日（等權重平均在後面按日期彙總）
+    b = {}
+    for H in (5, 10, 20, 60):
+        fwd = np.full(len(ac), np.nan)                        # 索引＝訊號日 t；進場 t+1 開盤、出場 t+H 收盤
+        ent = np.arange(1, len(ac))
+        ex = ent + H - 1
+        ok = ex < len(ac)
+        fwd[ent[ok] - 1] = ac[ex[ok]] / ao[ent[ok]] - 1 - COST
+        fwd[taint] = np.nan
+        b[H] = fwd
+    bench_parts.append(pd.DataFrame({f"b{H}": b[H] for H in b}, index=dates))
+    # POC 比較：各版本訊號 → 隔日開盤進場、持有 5／10／20 日（含成本；開盤漲停、疑似錯誤資料剔除）
+    in_rng = (dates >= t_start) & (dates <= t_end)
+    tradable = np.zeros(len(dates), bool)
+    tradable[:-1] = ro[1:] < rc[:-1] * LIMIT_UP_OPEN
+    base_ok = in_rng & tradable & ~taint
+    for name, m in poc_versions(cond).items():
+        ix = np.flatnonzero(m & base_ok)
+        if len(ix):
+            poc_rows.setdefault(name, []).append(pd.DataFrame(
+                {"代碼": code, "訊號日": dates[ix], "r5": b[5][ix], "r10": b[10][ix], "r20": b[20][ix]}))
+    # 條件拆解：拿掉某一條件時的訊號
+    cm = cond[COND_KEYS].to_numpy()
+    for drop in [None] + COND_KEYS:
+        mask = np.ones(len(cond), bool)
+        for j, k in enumerate(COND_KEYS):
+            if k != drop:
+                mask &= cm[:, j]
+        for t in np.nonzero(mask & ~taint)[0]:
+            if not (t_start <= dates[t] <= t_end) or t + 1 >= len(dates):
+                continue
+            if ro[t + 1] >= rc[t] * LIMIT_UP_OPEN:
+                continue
+            r10 = ac[t + 10] / ao[t + 1] - 1 - COST if t + 10 < len(ac) else np.nan
+            r20 = ac[t + 20] / ao[t + 1] - 1 - COST if t + 20 < len(ac) else np.nan
+            ablation_rows.append((drop or "原始 8 條件", code, dates[t], r10, r20))
+    # 正式交易
+    for t in np.nonzero(cond["signal"].to_numpy())[0]:
+        if not (t_start <= dates[t] <= t_end) or t + 1 >= len(dates):
+            continue
+        if taint[t]:
+            n_taint += 1
+            continue
+        if ro[t + 1] >= rc[t] * LIMIT_UP_OPEN:
+            n_skip_limit += 1
+            continue
+        e = t + 1
+        rec = {"代碼": code, "訊號日": dates[t].date(), "進場日": dates[e].date(), "進場價(原始)": ro[e]}
+        for H in HOLDS:
+            x = e + H - 1
+            rec[f"持有{H}日(%)"] = (ac[x] / ao[e] - 1 - COST) * 100 if x < len(ac) else np.nan
+        w = slice(e, min(e + 20, len(ac)))
+        rec["20日內最大浮虧(%)"] = (adj["low"].to_numpy()[w].min() / ao[e] - 1) * 100
+        rec["20日內最大浮盈(%)"] = (adj["high"].to_numpy()[w].max() / ao[e] - 1) * 100
+        for name, s, tp, hold in RULES:
+            res = simulate_rule(adj, e, s, tp, hold)
+            rec[name] = res[0] * 100 if res else np.nan
+            rec[name + "_出場"] = res[2] if res else None
+            rec[name + "_天數"] = (res[1] - e + 1) if res else None
+        for k in ("red_k", "vol_lots", "ma60_dev", "day_k", "day_d", "week_k"):
+            rec[k] = cond[k].iloc[t]
+        trades.append(rec)
+    return trades, bench_parts, ablation_rows, poc_rows, n_skip_limit, n_taint, n_taint_stock
+
+
+def _auto_workers() -> int:
+    """預設行程數：留一顆核心給系統，最多 8 個。"""
+    return max(1, min((os.cpu_count() or 2) - 1, 8))
+
+
+def _map_stocks(fn, items: list, workers: int):
+    """依序回傳 fn(item)。workers > 1 時用多行程（順序仍與 items 相同）。"""
+    if workers <= 1 or len(items) <= 1:
+        yield from map(fn, items)
+        return
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    # 一律用 spawn（Windows 的預設）：各平台行為一致，也避開多執行緒程式 fork 可能卡死的問題
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as ex:
+        yield from ex.map(fn, items, chunksize=max(1, min(16, len(items) // (workers * 4))))
+
+
 def run(start: str, end: str | None = None, source: str = "finmind",
-        codes: set[str] | None = None, tag: str = "", p=None) -> dict:
+        codes: set[str] | None = None, tag: str = "", p=None, workers: int = 1) -> dict:
     from local_screener import Screen103Params
     p = p or Screen103Params()
     folder = PRICES_YAHOO if source == "yahoo" else PRICES
@@ -471,83 +574,22 @@ def run(start: str, end: str | None = None, source: str = "finmind",
     trades, bench_parts, ablation_rows = [], [], []
     poc_rows: dict[str, list] = {}
     n_stock = n_skip_limit = n_taint = n_taint_stock = 0
-    for f in sorted(folder.glob("*.csv.gz")):
-        code = f.name[:4]
-        if codes is not None and code not in codes:
-            continue
-        raw = load_prices(code, folder)
-        if raw is None or len(raw) < 130:
+    todo = [f.name[:4] for f in sorted(folder.glob("*.csv.gz")) if codes is None or f.name[:4] in codes]
+    work = partial(_process_stock, folder=folder, source=source, p=p, t_start=t_start, t_end=t_end,
+                   split=split, red=red)
+    for res in _map_stocks(work, todo, workers):
+        if res is None:
             continue
         n_stock += 1
-        cond = conditions_103(raw, p)
-        adj = adjusted_yahoo(raw) if source == "yahoo" else adjusted(raw, _events_for(code, split, red))
-        taint = yahoo_taint(raw["adj_close"]) if source == "yahoo" else np.zeros(len(raw), bool)
-        n_taint_stock += int(taint.any())
-        ao, ac = adj["open"].to_numpy(), adj["close"].to_numpy()
-        rc, ro = raw["close"].to_numpy(), raw["open"].to_numpy()
-        dates = raw.index
-        # 基準：每天收盤後「買全部」→ 隔日開盤進場、持有 N 日（等權重平均在後面按日期彙總）
-        b = {}
-        for H in (5, 10, 20, 60):
-            fwd = np.full(len(ac), np.nan)                        # 索引＝訊號日 t；進場 t+1 開盤、出場 t+H 收盤
-            ent = np.arange(1, len(ac))
-            ex = ent + H - 1
-            ok = ex < len(ac)
-            fwd[ent[ok] - 1] = ac[ex[ok]] / ao[ent[ok]] - 1 - COST
-            fwd[taint] = np.nan
-            b[H] = fwd
-        bench_parts.append(pd.DataFrame({f"b{H}": b[H] for H in b}, index=dates))
-        # POC 比較：各版本訊號 → 隔日開盤進場、持有 5／10／20 日（含成本；開盤漲停、疑似錯誤資料剔除）
-        in_rng = (dates >= t_start) & (dates <= t_end)
-        tradable = np.zeros(len(dates), bool)
-        tradable[:-1] = ro[1:] < rc[:-1] * LIMIT_UP_OPEN
-        base_ok = in_rng & tradable & ~taint
-        for name, m in poc_versions(cond).items():
-            ix = np.flatnonzero(m & base_ok)
-            if len(ix):
-                poc_rows.setdefault(name, []).append(pd.DataFrame(
-                    {"代碼": code, "訊號日": dates[ix], "r5": b[5][ix], "r10": b[10][ix], "r20": b[20][ix]}))
-        # 條件拆解：拿掉某一條件時的訊號
-        cm = cond[COND_KEYS].to_numpy()
-        for drop in [None] + COND_KEYS:
-            mask = np.ones(len(cond), bool)
-            for j, k in enumerate(COND_KEYS):
-                if k != drop:
-                    mask &= cm[:, j]
-            for t in np.nonzero(mask & ~taint)[0]:
-                if not (t_start <= dates[t] <= t_end) or t + 1 >= len(dates):
-                    continue
-                if ro[t + 1] >= rc[t] * LIMIT_UP_OPEN:
-                    continue
-                r10 = ac[t + 10] / ao[t + 1] - 1 - COST if t + 10 < len(ac) else np.nan
-                r20 = ac[t + 20] / ao[t + 1] - 1 - COST if t + 20 < len(ac) else np.nan
-                ablation_rows.append((drop or "原始 8 條件", code, dates[t], r10, r20))
-        # 正式交易
-        for t in np.nonzero(cond["signal"].to_numpy())[0]:
-            if not (t_start <= dates[t] <= t_end) or t + 1 >= len(dates):
-                continue
-            if taint[t]:
-                n_taint += 1
-                continue
-            if ro[t + 1] >= rc[t] * LIMIT_UP_OPEN:
-                n_skip_limit += 1
-                continue
-            e = t + 1
-            rec = {"代碼": code, "訊號日": dates[t].date(), "進場日": dates[e].date(), "進場價(原始)": ro[e]}
-            for H in HOLDS:
-                x = e + H - 1
-                rec[f"持有{H}日(%)"] = (ac[x] / ao[e] - 1 - COST) * 100 if x < len(ac) else np.nan
-            w = slice(e, min(e + 20, len(ac)))
-            rec["20日內最大浮虧(%)"] = (adj["low"].to_numpy()[w].min() / ao[e] - 1) * 100
-            rec["20日內最大浮盈(%)"] = (adj["high"].to_numpy()[w].max() / ao[e] - 1) * 100
-            for name, s, tp, hold in RULES:
-                res = simulate_rule(adj, e, s, tp, hold)
-                rec[name] = res[0] * 100 if res else np.nan
-                rec[name + "_出場"] = res[2] if res else None
-                rec[name + "_天數"] = (res[1] - e + 1) if res else None
-            for k in ("red_k", "vol_lots", "ma60_dev", "day_k", "day_d", "week_k"):
-                rec[k] = cond[k].iloc[t]
-            trades.append(rec)
+        tr, bp, ab, pr, n_lim, n_tnt, n_tnt_stock = res
+        trades += tr
+        bench_parts += bp
+        ablation_rows += ab
+        for name, parts in pr.items():
+            poc_rows.setdefault(name, []).extend(parts)
+        n_skip_limit += n_lim
+        n_taint += n_tnt
+        n_taint_stock += n_tnt_stock
 
     T = pd.DataFrame(trades)
     B = pd.concat(bench_parts).groupby(level=0).mean()               # 每個訊號日：全市場等權重
@@ -558,7 +600,8 @@ def run(start: str, end: str | None = None, source: str = "finmind",
                "資料疑似錯誤剔除": n_taint, "有疑似錯誤的股票數": n_taint_stock, "可交易筆數": int(len(T)),
                "成本": "來回 0.585%", "params": asdict(p)}
     if T.empty:
-        json.dump(summary, open(out_dir / "summary.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(out_dir / "summary.json", "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, ensure_ascii=False, indent=1)
         return summary
     T["訊號日"] = pd.to_datetime(T["訊號日"])
     bmap = B.reindex(T["訊號日"])
@@ -605,7 +648,8 @@ def run(start: str, end: str | None = None, source: str = "finmind",
     summary["POC 比較"] = poc_compare(poc_rows, B, out_dir)
     # 投組模擬：每筆訊號等權重、同時持有不限檔數；沒有部位的日子報酬 0
     summary["投組模擬"] = {name: portfolio(T, name) for name in ("持有10日", "停損8%＋持有20日")}
-    json.dump(summary, open(out_dir / "summary.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=str)
+    with open(out_dir / "summary.json", "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, ensure_ascii=False, indent=1, default=str)
     return summary
 
 
@@ -684,6 +728,8 @@ def main():
     r.add_argument("--poc-lookback", type=int, default=125, help="成交量分佈回看交易日數（125≈26週、250≈52週）")
     r.add_argument("--poc-tol", type=float, default=3.0, help="收盤距 POC 容許範圍（%%）")
     r.add_argument("--no-poc-above", action="store_true", help="「價值區內且高於 POC」不算符合")
+    r.add_argument("--workers", type=int, default=0,
+                   help="平行行程數（預設 0＝自動：CPU 核心數 − 1，最多 8；1＝不平行）。結果與行程數無關")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch_yahoo(a.start) if a.source == "yahoo" else fetch_all(a.start)
@@ -700,7 +746,7 @@ def main():
         from local_screener import Screen103Params
         p = Screen103Params(poc_filter=a.poc_filter, poc_lookback=a.poc_lookback, poc_tol=a.poc_tol,
                             poc_allow_above=not a.no_poc_above)
-        s = run(a.start, a.end, a.source, codes=codes, tag=tag, p=p)
+        s = run(a.start, a.end, a.source, codes=codes, tag=tag, p=p, workers=a.workers or _auto_workers())
         print(json.dumps({k: s[k] for k in ("資料來源", "期間", "股票池", "訊號數", "可交易筆數")}, ensure_ascii=False))
         if s.get("POC 比較"):
             cols = ["訊號數", "10日勝率(%)", "10日平均(%)", "10日超額平均(%)", "20日勝率(%)", "20日平均(%)", "20日超額平均(%)"]

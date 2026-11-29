@@ -82,3 +82,18 @@ def test_with_lkg_falls_back(tmp_path, monkeypatch):
 
     with pytest.raises(ScrapeError):
         services.with_lkg("other", fail)
+
+
+def test_with_lkg_save_false_leaves_saving_to_caller(tmp_path, monkeypatch):
+    """save=False：成功時不存檔（由呼叫端在真的抓到新資料時存），失敗時仍讀回上次成功結果。"""
+    monkeypatch.setattr(scrape_utils, "LKG_DIR", tmp_path)
+    data, stale = services.with_lkg("k", lambda: {"v": 1}, save=False)
+    assert data == {"v": 1} and stale is None and scrape_utils.lkg_load("k") is None
+
+    def fail():
+        raise ScrapeError("blocked", "403")
+    with pytest.raises(ScrapeError):
+        services.with_lkg("k", fail, save=False)
+    scrape_utils.lkg_save("k", {"v": 2})
+    data, stale = services.with_lkg("k", fail, save=False)
+    assert data == {"v": 2} and stale is not None

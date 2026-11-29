@@ -46,8 +46,10 @@ def display_single_stock_analysis(stock_identifier: str):
             render_financial_snapshot(stock_code)
 
 
+@st.fragment
 def render_kline(stock_code: str, stock_name: str):
-    """券商風日K線：K棒＋20/60EMA＋分價量＋成交量（共用技術分析的日線快取，不另打 FinMind）。"""
+    """券商風日K線：K棒＋20/60EMA＋分價量＋成交量（共用技術分析的日線快取，不另打 FinMind）。
+    st.fragment：切換區間／副圖／上色只重畫這張圖，其他分頁的圖表不跟著重跑。"""
     c1, c2, c3 = st.columns([1, 1.4, 1])
     months = c1.radio("區間", [3, 6], format_func=lambda m: f"{m} 個月", horizontal=True,
                       key=f"kline_m_{stock_code}")
