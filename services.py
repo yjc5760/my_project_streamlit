@@ -185,6 +185,105 @@ def run_screen_103(params: dict) -> dict:
     }
 
 
+# 月營收選股「回測驗證版」：backtest_revenue.py 回測 2019～2026 的設定（排名版＋流動性）
+REV_TOP_N = 20
+REV_MIN_VOL_LOTS = 500.0
+REV_ANNOUNCE_DAY = 11          # 月營收法定次月 10 日前公告 → 11 日起才確定全部公告，換股日＝11 日起第一個交易日
+
+
+def _shift_ym(ym: int, k: int) -> int:
+    y, m = divmod(ym, 100)
+    i = y * 12 + (m - 1) + k
+    return (i // 12) * 100 + i % 12 + 1
+
+
+def revenue_cutoff(ym: int) -> pd.Timestamp:
+    """資料月份 ym 的換股基準日：次月 11 日（換股日＝這天起第一個交易日；均量只用這天以前的日線）。"""
+    nxt = _shift_ym(ym, 1)
+    return pd.Timestamp(nxt // 100, nxt % 100, REV_ANNOUNCE_DAY)
+
+
+def revenue_rebalance_date(ym: int, cal: pd.DatetimeIndex) -> pd.Timestamp | None:
+    """資料月份 ym 的換股日：次月 11 日起第一個交易日（cal＝交易日曆）。"""
+    i = cal.searchsorted(revenue_cutoff(ym))
+    return cal[i] if i < len(cal) else None
+
+
+def vol20_lots_asof(price: pd.DataFrame, before: pd.Timestamp, n: int = 20) -> float | None:
+    """before 以前（不含）最近 n 個交易日的平均成交量（張）。price 需有 Volume 或 volume 欄（股）。"""
+    col = "Volume" if "Volume" in price else "volume"
+    v = price[col].dropna()
+    v = v[v.index < before].iloc[-n:]
+    return float(v.mean()) / 1000 if len(v) == n else None
+
+
+def parse_ym(text) -> int | None:
+    """'2026/10' → 202610"""
+    m = re.match(r"^\s*(\d{4})/(\d{1,2})", str(text))
+    return int(m.group(1)) * 100 + int(m.group(2)) if m else None
+
+
+def previous_ranked(params: dict, cur_ym: int, price_fn: Callable[[str], pd.DataFrame],
+                    top_n: int = REV_TOP_N, min_vol_lots: float = REV_MIN_VOL_LOTS) -> tuple[int, pd.DataFrame]:
+    """上一個資料月份的回測驗證版名單（均量用當時換股日以前的 20 日）。回傳 (上月 ym, 名單)。"""
+    from revenue_screener import screen_month
+    prev = _shift_ym(cur_ym, -1)
+    matches = screen_month(prev // 100, prev % 100, RevenueParams(**params))[0]
+    cutoff = revenue_cutoff(prev)
+    return prev, rank_revenue(matches, lambda c: vol20_lots_asof(price_fn(c), cutoff), top_n, min_vol_lots)
+
+
+REBALANCE_ORDER = {"買進": 0, "續抱": 1, "賣出": 2}
+
+
+def rebalance_list(cur: pd.DataFrame, prev: pd.DataFrame) -> pd.DataFrame:
+    """本月與上月名單 → 換股清單：買進（新進）、續抱、賣出（跌出名單），附兩個月的排名。"""
+    def ranks(df):
+        if df is None or df.empty:
+            return {}
+        return {str(c).strip(): (int(r), n) for c, r, n in zip(df["代碼"], df["排名"], df["名稱"])}
+    rc, rp = ranks(cur), ranks(prev)
+    rows = []
+    for code in dict.fromkeys([*rc, *rp]):
+        act = "續抱" if code in rc and code in rp else ("買進" if code in rc else "賣出")
+        rows.append({"動作": act, "代碼": code, "名稱": (rc.get(code) or rp.get(code))[1],
+                     "本月排名": rc[code][0] if code in rc else None,
+                     "上月排名": rp[code][0] if code in rp else None})
+    out = pd.DataFrame(rows, columns=["動作", "代碼", "名稱", "本月排名", "上月排名"])
+    if out.empty:
+        return out
+    out["_o"] = out["動作"].map(REBALANCE_ORDER)
+    out["_r"] = out["本月排名"].fillna(out["上月排名"])
+    return out.sort_values(["_o", "_r"]).drop(columns=["_o", "_r"]).reset_index(drop=True)
+
+
+def rank_revenue(matches: pd.DataFrame, vol_fn: Callable[[str], float | None],
+                 top_n: int = REV_TOP_N, min_vol_lots: float = REV_MIN_VOL_LOTS) -> pd.DataFrame:
+    """
+    依「最弱月超越前高(%)」由大到小，跳過 20 日均量（張）低於 min_vol_lots 或取不到的，取前 top_n 檔。
+    vol_fn(code) → 20 日均量（張）；依排名順序呼叫，湊滿 top_n 就停（MCP 可以邊抓邊選）。
+    回傳入選列，加上「排名」「20日均量(張)」。
+    """
+    if matches is None or matches.empty:
+        return pd.DataFrame(columns=["排名", *(matches.columns if matches is not None else []), "20日均量(張)"])
+    df = matches.reset_index(drop=True).sort_values("最弱月超越前高(%)", ascending=False, kind="stable")
+    picked: list[tuple] = []
+    for idx, code in zip(df.index, df["代碼"]):
+        if len(picked) >= top_n:
+            break
+        try:
+            v = vol_fn(str(code).strip())
+        except Exception:                          # noqa: BLE001  抓不到量 → 跳過
+            v = None
+        if v is None or pd.isna(v) or v < min_vol_lots:
+            continue
+        picked.append((idx, float(v)))
+    out = df.loc[[i for i, _ in picked]].copy()
+    out["20日均量(張)"] = [round(v) for _, v in picked]
+    out.insert(0, "排名", range(1, len(out) + 1))
+    return out
+
+
 def run_screen_revenue(params: dict) -> dict:
     res = screen_revenue(params=RevenueParams(**params))
     n_cand = len(res.detail) + len(res.errors)

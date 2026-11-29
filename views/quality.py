@@ -10,7 +10,7 @@ from quality_screener import QualityParams
 from revenue_screener import RevenueParams
 from scrape_utils import ScrapeError
 from viz import SERIES
-from views.common import cached_screen_quality, render_chart_picker
+from views.common import INST_COLUMN_CONFIG, cached_screen_quality, institutional_toggle, render_chart_picker
 
 
 def _fmt_seq(seq, unit="") -> str:
@@ -70,7 +70,8 @@ def display_quality_results():
     if res["matches"]:
         st.success(f"共 {len(res['matches'])} 檔通過全部條件")
         df = pd.DataFrame([_quality_row(d, weeks) for d in res["matches"]]).drop(columns=["未通過"])
-        st.dataframe(df, hide_index=True)
+        df = institutional_toggle(df, key="quality")
+        st.dataframe(df, hide_index=True, column_config=INST_COLUMN_CONFIG)
         render_chart_picker([(r["代碼"], r["名稱"]) for r in res["matches"]], key="quality")
     else:
         st.warning("目前沒有通過全部條件的股票。")

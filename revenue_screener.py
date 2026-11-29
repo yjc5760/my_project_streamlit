@@ -339,19 +339,20 @@ def _ym_txt(v: int) -> str:
     return f"{v // 100}/{v % 100:02d}"
 
 
-def screen_revenue(as_of=None, params: RevenueParams | None = None, max_workers: int = 4,
-                   progress_cb: Callable[[int, int, str], None] | None = None,
-                   with_quotes: bool = True) -> RevenueResult:
-    p = params or RevenueParams()
-    as_of = _to_date(as_of)
-    year, last_month = divmod(find_latest_month(as_of), 100)
+def screen_month(year: int, last_month: int, p: RevenueParams, max_workers: int = 4,
+                 progress_cb: Callable[[int, int, str], None] | None = None
+                 ) -> tuple[pd.DataFrame, pd.DataFrame, list, int, list]:
+    """
+    以 year 年 last_month 月為「當月」選股（選股本體；回測也呼叫這個函式，保證和實際選股同一套邏輯）。
+    回傳 (matches, detail, months_loaded, universe_size, notes)。
+    """
     rev, loaded = load_year_months(year, last_month, max_workers, progress_cb)
     coarse = coarse_revenue(rev, year, last_month, p)
     cands = coarse[coarse["pass_yoy"]].reset_index(drop=True)
     print(f"[月營收] 載入月份 {[(f'{y}/{m:02d}', n) for y, m, n in loaded]}")
     print(f"[月營收] 全市場 {len(coarse)} 檔 → {year} 年 1～{last_month} 月年增率皆 > {p.yoy_min}%：{len(cands)} 檔")
 
-    notes, errors = [], {}
+    notes = []
     if len(cands):
         detail, missing = same_month_ceiling(cands, year, last_month, p, max_workers, progress_cb)
         if missing:
@@ -376,6 +377,17 @@ def screen_revenue(as_of=None, params: RevenueParams | None = None, max_workers:
     base_cols = ["代碼", "名稱", "市場", "營收月份", "檢查月份", "單月營收(億)", "月增(%)",
                  "年增(%)", "最弱月超越前高(%)"]
     matches = pd.DataFrame(recs) if recs else pd.DataFrame(columns=base_cols)
+    return matches, detail, loaded, len(coarse), notes
+
+
+def screen_revenue(as_of=None, params: RevenueParams | None = None, max_workers: int = 4,
+                   progress_cb: Callable[[int, int, str], None] | None = None,
+                   with_quotes: bool = True) -> RevenueResult:
+    p = params or RevenueParams()
+    as_of = _to_date(as_of)
+    year, last_month = divmod(find_latest_month(as_of), 100)
+    matches, detail, loaded, n_universe, notes = screen_month(year, last_month, p, max_workers, progress_cb)
+    errors: dict = {}
 
     if with_quotes and len(matches):
         try:
@@ -387,7 +399,7 @@ def screen_revenue(as_of=None, params: RevenueParams | None = None, max_workers:
         except ScreenerError as e:
             notes.append(f"最新股價取不到，未附收盤價／成交張數：{e}")
 
-    return RevenueResult(matches, detail, as_of, loaded, len(coarse), errors, notes)
+    return RevenueResult(matches, detail, as_of, loaded, n_universe, errors, notes)
 
 
 def diagnose(codes: list[str], as_of=None, p: RevenueParams | None = None) -> None:

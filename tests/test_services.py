@@ -97,3 +97,59 @@ def test_with_lkg_save_false_leaves_saving_to_caller(tmp_path, monkeypatch):
     scrape_utils.lkg_save("k", {"v": 2})
     data, stale = services.with_lkg("k", fail, save=False)
     assert data == {"v": 2} and stale is not None
+
+
+def test_rank_revenue_skips_illiquid_and_stops_early():
+    m = pd.DataFrame({"代碼": ["A", "B", "C", "D", "E"], "名稱": list("abcde"),
+                      "最弱月超越前高(%)": [5.0, 50.0, 30.0, 10.0, 40.0]})
+    vols = {"A": 900, "B": 100, "C": 800, "D": None, "E": 600}
+    asked = []
+    out = services.rank_revenue(m, lambda c: (asked.append(c), vols[c])[1], top_n=2, min_vol_lots=500)
+    assert list(out["代碼"]) == ["E", "C"] and list(out["排名"]) == [1, 2]
+    assert list(out["20日均量(張)"]) == [600, 800]
+    assert asked == ["B", "E", "C"]                                    # 依排名問，湊滿就停
+    assert services.rank_revenue(m.iloc[:0], lambda c: 1).empty
+
+
+def test_revenue_cutoff_and_rebalance_date():
+    assert services.revenue_cutoff(202610) == pd.Timestamp("2026-11-11")
+    assert services.revenue_cutoff(202612) == pd.Timestamp("2027-01-11")
+    cal = pd.bdate_range("2026-11-01", "2026-11-30")
+    assert services.revenue_rebalance_date(202610, cal) == pd.Timestamp("2026-11-11")
+    assert services.revenue_rebalance_date(202611, cal) is None
+    assert services.parse_ym("2026/10") == 202610 and services.parse_ym("x") is None
+
+
+def test_vol20_lots_asof_excludes_cutoff_day():
+    idx = pd.bdate_range("2026-10-01", periods=40)
+    price = pd.DataFrame({"Volume": [1000.0] * 30 + [9_000_000.0] * 10}, index=idx)
+    cut = idx[30]                                                       # 量放大的第一天：不算進去
+    assert services.vol20_lots_asof(price, cut) == 1.0
+    assert services.vol20_lots_asof(price, idx[10]) is None             # 不足 20 天
+    assert services.vol20_lots_asof(price.rename(columns={"Volume": "volume"}), cut) == 1.0
+
+
+def test_rebalance_list():
+    cur = pd.DataFrame({"排名": [1, 2, 3], "代碼": ["A", "B", "C"], "名稱": ["a", "b", "c"]})
+    prev = pd.DataFrame({"排名": [1, 2], "代碼": ["C", "D"], "名稱": ["c", "d"]})
+    t = services.rebalance_list(cur, prev)
+    assert list(t["動作"]) == ["買進", "買進", "續抱", "賣出"]
+    assert list(t["代碼"]) == ["A", "B", "C", "D"]
+    row_c = t[t["代碼"] == "C"].iloc[0]
+    assert row_c["本月排名"] == 3 and row_c["上月排名"] == 1
+    assert list(services.rebalance_list(cur, pd.DataFrame())["動作"]) == ["買進"] * 3
+
+
+def test_previous_ranked_uses_previous_month_and_cutoff(monkeypatch):
+    import revenue_screener as rs
+    seen = {}
+    m = pd.DataFrame({"代碼": ["A", "B"], "名稱": ["a", "b"], "最弱月超越前高(%)": [1.0, 2.0]})
+    monkeypatch.setattr(rs, "screen_month", lambda y, mo, p: (seen.setdefault("ym", y * 100 + mo), m)[1:] + (None, None, None))
+    idx = pd.bdate_range("2026-09-01", "2026-11-30")
+    def price_fn(code):
+        vol = 600_000.0 if code == "A" else 100_000.0
+        return pd.DataFrame({"Volume": vol}, index=idx)
+    prev_ym, out = services.previous_ranked({"yoy_min": 0.0, "lookback_years": 4, "per_company_month": False},
+                                            202610, price_fn, top_n=20, min_vol_lots=500)
+    assert prev_ym == 202609 and seen["ym"] == 202609
+    assert list(out["代碼"]) == ["A"]                                   # B 量不足

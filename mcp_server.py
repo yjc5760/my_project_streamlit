@@ -251,8 +251,16 @@ async def my_stock_103(
 # ──────────────────────────────────────────────────────────────────────────────
 # 工具 3：月營收選股（本機計算）
 # ──────────────────────────────────────────────────────────────────────────────
-def _run_rev(params: dict) -> dict:
+def _vol20_lots(code: str) -> float | None:
+    from stock_analyzer import avg_volume_before_today
+    v = avg_volume_before_today(_price_history(code)["Volume"], 20)
+    return v / 1000 if v is not None else None
+
+
+def _run_rev(params: dict, top_n: int = services.REV_TOP_N,
+             min_volume_lots: float = services.REV_MIN_VOL_LOTS) -> dict:
     res, stale = _with_lkg(lkg_key("screen_revenue", params), services.run_screen_revenue, params)
+    ranked = services.rank_revenue(res["matches"], _vol20_lots, top_n, min_volume_lots) if top_n > 0 else None
     return {
         "queried_at": _now(),
         "params": params,
@@ -261,6 +269,10 @@ def _run_rev(params: dict) -> dict:
         "n_candidates": res["n_candidates"],
         "count": len(res["matches"]),
         "stocks": _records(res["matches"]),
+        **({"backtested_view": {
+            "rule": f"依最弱月超越前高排序，跳過 20 日均量 < {min_volume_lots:g} 張，取前 {top_n} 檔"
+                    "（backtest_revenue.py 回測 2019～2026 的設定；回測假設每月 11 日後第一個交易日換股）",
+            "count": len(ranked), "stocks": _records(ranked)}} if ranked is not None else {}),
         "fetch_errors": res["errors"],
         "notes": res["notes"],
         "stale": stale,
@@ -272,6 +284,8 @@ async def monthly_revenue_pick(
     lookback_years: int = 4,
     yoy_min: float = 0.0,
     per_company_month: bool = False,
+    top_n: int = 20,
+    min_volume_lots: float = 500,
 ) -> dict:
     """月營收選股（本機計算）：今年每個月都創同期新高。
 
@@ -282,11 +296,13 @@ async def monthly_revenue_pick(
         lookback_years: 每月營收須高於過去幾年同月份的最高值（預設 4 年）。
         yoy_min: 每月年增率下限（%，須大於此值；預設 0）。
         per_company_month: True＝各公司以自己今年最新公告月份為當月；False＝全市場統一以最新公告月份為當月（未公告者不入選）。
+        top_n: 另回傳「回測驗證版」backtested_view：依最弱月超越前高取前 N 檔（預設 20；0＝不算，省下逐檔抓日線）。
+        min_volume_lots: 回測驗證版的 20 日均量下限（張，預設 500）。
     """
     params = asdict(RevenueParams(
         yoy_min=float(yoy_min), lookback_years=int(lookback_years), per_company_month=per_company_month,
     ))
-    return await _in_thread(_run_rev, params)
+    return await _in_thread(_run_rev, params, int(top_n), float(min_volume_lots))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -407,6 +423,53 @@ async def stock_analysis(stock: str, save_charts: bool = True) -> dict:
         save_charts: 是否把三張圖存成 HTML 到專案的 mcp_output/ 資料夾，並回傳檔案路徑。
     """
     return await _in_thread(_single, stock, save_charts)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 工具：三大法人買賣超
+# ──────────────────────────────────────────────────────────────────────────────
+def _institutional(stock: str, days: int, save_chart: bool) -> dict:
+    import institutional
+    code = get_stock_code(stock)
+    if not code:
+        raise ValueError(f"找不到股票「{stock}」，請輸入代碼（如 2330）或名稱（如 台積電）")
+    info = twstock.codes.get(code)
+    name = info.name if info else code
+    days = max(5, min(int(days), 240))
+    net = institutional.fetch_institutional(code, days)
+    try:
+        holding = institutional.fetch_shareholding(code)
+    except Exception:                           # noqa: BLE001  持股比抓不到不影響買賣超
+        holding = None
+    out = {"queried_at": _now(), "code": code, "name": name,
+           "source": "FinMind TaiwanStockInstitutionalInvestorsBuySell、TaiwanStockShareholding",
+           **institutional.summarize(net, holding),
+           "近10日明細(張)": _records(net.tail(10).rename_axis("date").reset_index().assign(date=lambda d: d["date"].dt.strftime("%Y-%m-%d")))}
+    if save_chart:
+        try:
+            close = _price_history(code)["close"]
+        except Exception:                       # noqa: BLE001
+            close = None
+        stamp = datetime.now(TZ).strftime("%Y%m%d")
+        fig = institutional.plot_institutional(net, close, f"{name} {code} 三大法人買賣超")
+        out["chart_file"] = _save_fig(fig, OUT_DIR / f"{code}_{stamp}_institutional.html")
+        prune_outputs(OUT_DIR)
+    return out
+
+
+@mcp.tool()
+async def institutional_flow(stock: str, days: int = 60, save_chart: bool = False) -> dict:
+    """三大法人買賣超（張）：外資、投信、自營商的今日／近 5 日／近 20 日買賣超與連續買賣超天數，
+    外資持股比與 20 日變化、外資與投信近 20 日買超占股本，以及 signals（只陳述事實，例如「投信連續買超 4 日」）。
+
+    外資含外資自營商；自營商含避險。連續天數：正＝連續買超、負＝連續賣超。
+
+    Args:
+        stock: 股票代碼或名稱，例如 "2344" 或 "華邦電"。
+        days: 取最近幾個交易日（5～240，預設 60）；摘要的 5 日／20 日固定。
+        save_chart: 是否把「收盤價＋累計買賣超＋每日買賣超」圖存成 HTML 到 mcp_output/。
+    """
+    return await _in_thread(_institutional, stock, days, save_chart)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

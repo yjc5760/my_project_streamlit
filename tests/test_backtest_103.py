@@ -126,6 +126,8 @@ def test_run_parallel_matches_serial(tmp_path, monkeypatch):
     monkeypatch.setattr(bt, "PRICES_YAHOO", prices)
     monkeypatch.setattr(bt, "CACHE", tmp_path)
     monkeypatch.setattr(bt, "OUT", tmp_path / "out")
+    import market_regime
+    monkeypatch.setattr(market_regime, "TAIEX_FILE", tmp_path / "taiex.csv")   # 不受本機有沒有抓加權指數影響
     for i, code in enumerate(["1101", "2330", "3008", "6488"]):
         df = make_ohlcv(n=320, start="2025-01-02", seed=10 + i, trend=0.05)
         df["adj_close"] = df["close"]
@@ -139,3 +141,34 @@ def test_run_parallel_matches_serial(tmp_path, monkeypatch):
     assert json.dumps(s1, ensure_ascii=False, default=str) == json.dumps(s2, ensure_ascii=False, default=str)
     out = tmp_path / "out"
     assert (out / "yahoo_w1" / "trades.csv").read_bytes() == (out / "yahoo_w2" / "trades.csv").read_bytes()
+
+
+def test_trade_path_compounds_to_trade_return():
+    """每日報酬連乘 ≈ 該筆交易報酬（成本在進場日扣，誤差只有成本×報酬的二階項）。"""
+    df = make_ohlcv(n=60, seed=4)
+    o, c = df["open"].to_numpy(), df["close"].to_numpy()
+    e, x = 10, 19
+    r = bt.trade_path(o, c, e, x)
+    assert len(r) == 10
+    assert np.prod(1 + r) - 1 == pytest.approx(c[x] / o[e] - 1 - bt.COST, abs=2e-3)
+    stop = o[e] * 0.92                                              # 停損出場價
+    r2 = bt.trade_path(o, c, e, 14, exit_px=stop)
+    assert np.prod(1 + r2) - 1 == pytest.approx(0.92 - 1 - bt.COST, abs=2e-3)
+
+
+def test_portfolio_equal_weight_daily():
+    """兩筆重疊的交易：重疊的日子取平均；沒有部位的日子報酬 0。"""
+    cal = pd.bdate_range("2025-01-01", periods=10)
+    paths = {"持有10日": [(cal[0:3].to_numpy(), np.array([0.10, 0.0, 0.0])),
+                          (cal[1:3].to_numpy(), np.array([0.20, -0.10])),
+                          (cal[6:7].to_numpy(), np.array([0.05]))]}
+    T = pd.DataFrame(index=[0, 1, 2])
+    eq = bt.equity_curve(T, "持有10日", paths, cal)
+    daily = eq.pct_change().fillna(eq.iloc[0] - 1)
+    assert list(daily.round(6)) == [0.10, 0.10, -0.05, 0.0, 0.0, 0.0, 0.05]
+    pf = bt.portfolio(T, "持有10日", paths, cal)
+    assert pf["有持股的天數比例(%)"] == round(4 / 7 * 100, 1) and pf["平均同時持股數"] == round(6 / 4, 1)
+    assert bt.portfolio(T.loc[[2]], "持有10日", paths, cal)["平均同時持股數"] == 1.0
+    eq2 = bt.equity_curve(T, "持有10日", paths, cal, slots=4)          # 每筆 1/4 資金
+    d2 = eq2.pct_change().fillna(eq2.iloc[0] - 1)
+    assert list(d2.round(6)) == [0.025, 0.05, -0.025, 0.0, 0.0, 0.0, 0.0125]

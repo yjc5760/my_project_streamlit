@@ -8,6 +8,7 @@ import streamlit as st
 
 try:
     from market_calendar import is_trading_hours
+    from views.backtest import display_backtest_results, display_revenue_backtest
     from views.concentration import display_concentration_results
     from views.quality import display_quality_results
     from views.ranking import display_ranking_results
@@ -78,6 +79,12 @@ def main():
     if st.sidebar.button("四條件選股（營收＋均線＋大戶＋現金流）"):
         st.session_state.action = "quality_pick"
 
+    st.sidebar.header("策略回測")
+    if st.sidebar.button("回測結果：月營收選股"):
+        st.session_state.action = "backtest_revenue"
+    if st.sidebar.button("回測結果：我的選股103"):
+        st.session_state.action = "backtest_103"
+
     st.sidebar.header("盤中即時排行")
     if st.sidebar.button("漲幅排行榜 (上市)"):
         st.session_state.action = "rank_listed"
@@ -99,6 +106,8 @@ def main():
         "my_stock_picks":        display_my_103_results,
         "monthly_revenue_pick":  display_monthly_revenue_results,
         "quality_pick":          display_quality_results,
+        "backtest_103":          display_backtest_results,
+        "backtest_revenue":      display_revenue_backtest,
         "rank_listed":           lambda: display_ranking_results("上市"),
         "rank_otc":              lambda: display_ranking_results("上櫃"),
         "single_stock_analysis": lambda: display_single_stock_analysis(st.session_state.stock_id),

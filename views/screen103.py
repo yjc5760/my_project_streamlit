@@ -8,8 +8,9 @@ import streamlit as st
 from local_screener import Screen103Params, ScreenerError
 from scrape_utils import lkg_key
 from viz import MARGIN_SCALE, heat_table
-from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_screen_103, _show_stale,
-                          _with_lkg, add_kdi_columns, cached_analyze_stock, render_chart_picker)
+from views.common import (INST_COLUMN_CONFIG, INST_COLUMNS, KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_screen_103,
+                          _show_stale, _with_lkg, add_kdi_columns, cached_analyze_stock, institutional_toggle,
+                          render_chart_picker)
 
 
 def _describe_103(p: dict) -> str:
@@ -98,6 +99,10 @@ def display_my_103_results():
         with st.expander(f"⚠️ {len(res['errors'])} 檔候選股抓不到日線，未納入判斷"):
             st.write(res['errors'])
     st.info(_describe_103(params))
+    from views.backtest import regime_hint
+    hint = regime_hint()
+    if hint:
+        st.caption("📊 " + hint + "（詳見側邊欄「回測結果：我的選股103」）")
 
     scraped_df = res['matches'].copy()
     if scraped_df.empty:
@@ -119,12 +124,13 @@ def display_my_103_results():
     scraped_df['K'] = pd.to_numeric(scraped_df['日K'], errors='coerce')
     scraped_df['D'] = pd.to_numeric(scraped_df['日D'], errors='coerce')
 
+    scraped_df = institutional_toggle(scraped_df, key="103")
     display_columns = [
-        '代碼', '名稱', 'K', 'D', 'I值', '市場', '股價日期',
+        '代碼', '名稱', 'K', 'D', 'I值', *INST_COLUMNS, '市場', '股價日期',
         '成交', '漲跌價', '漲跌幅', '成交張數', '紅K棒幅', '季線乖離', '週K'
     ]
     st.dataframe(scraped_df[[c for c in display_columns if c in scraped_df.columns]],
-                 column_config=KDI_COLUMN_CONFIG)
+                 column_config={**KDI_COLUMN_CONFIG, **INST_COLUMN_CONFIG})
 
     if {'量比', '週K變化', '月季線差(%)'}.issubset(scraped_df.columns):
         _plot_103_margins(scraped_df, params)

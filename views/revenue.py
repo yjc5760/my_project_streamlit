@@ -11,8 +11,14 @@ from local_screener import ScreenerError
 from revenue_screener import RevenueParams
 from scrape_utils import lkg_key
 from viz import DOWN_COLOR, REVENUE_SCALE, UP_COLOR, heat_table, i_small_multiples
-from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_screen_revenue,
-                          _drop_no_data, _show_stale, _with_lkg, add_kdi_columns, render_chart_picker)
+import services
+from services import REV_MIN_VOL_LOTS, REV_TOP_N, rank_revenue
+from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_screen_revenue, _drop_no_data,
+                          _show_stale, _with_lkg, add_kdi_columns, cached_previous_ranked, render_chart_picker,
+                          vol20_asof)
+
+MODE_RANKED = "回測驗證版"
+MODE_ALL = "全部符合條件"
 
 
 def display_monthly_revenue_visualization(df: pd.DataFrame):
@@ -189,6 +195,55 @@ def display_monthly_revenue_visualization(df: pd.DataFrame):
                     st.plotly_chart(fig_q, width="stretch")
 
 
+def _ranked_view(df: pd.DataFrame, vol20: dict, vol_before: pd.Timestamp) -> tuple[pd.DataFrame, str, int, float]:
+    """顯示模式：回測驗證版（預設；最弱月超越前高前 N 檔、20 日均量門檻）或全部符合條件。"""
+    c1, c2, c3 = st.columns([2, 1, 1])
+    mode = c1.radio("顯示", [MODE_RANKED, MODE_ALL], horizontal=True, key="rev_mode",
+                    help="回測驗證版＝依「最弱月超越前高」排序，跳過 20 日均量不足的，取前 N 檔（回測 2019～2026 用的設定）")
+    if mode == MODE_ALL:
+        st.caption(f"全部 {len(df)} 檔符合條件（依最弱月超越前高排序）。")
+        return df.sort_values("最弱月超越前高(%)", ascending=False, kind="stable"), mode, REV_TOP_N, REV_MIN_VOL_LOTS
+    top_n = int(c2.number_input("前 N 檔", 5, 100, REV_TOP_N, step=5, key="rev_topn"))
+    min_vol = float(c3.number_input("20日均量下限（張）", 0, 50000, int(REV_MIN_VOL_LOTS), step=100,
+                                    key="rev_minvol"))
+    view = rank_revenue(df, lambda c: vol20.get(c), top_n, min_vol)
+    custom = top_n != REV_TOP_N or min_vol != REV_MIN_VOL_LOTS
+    st.caption(f"{MODE_RANKED}：{len(df)} 檔符合條件中，依「最弱月超越前高」排序、跳過 20 日均量 < {min_vol:,.0f} 張的，"
+               f"取前 {top_n} 檔（入選 {len(view)} 檔）。20 日均量＝{vol_before:%Y/%m/%d} 以前 20 個交易日。"
+               + ("（已改成和回測不同的設定）" if custom else ""))
+    from views.backtest import revenue_backtest_hint
+    hint = revenue_backtest_hint()
+    if hint:
+        st.caption("📊 " + hint)
+    return view, mode, top_n, min_vol
+
+
+@st.fragment
+def _render_rebalance(params: dict, cur_ym: int, view: pd.DataFrame, top_n: int, min_vol: float):
+    """換股清單：本月名單 vs 上月名單（同一套規則，均量用各自換股日以前的 20 日）。"""
+    st.subheader("📋 換股清單（與上月比較）")
+    key = f"rev_rebal_{cur_ym}_{top_n}_{min_vol:g}"
+    if not st.session_state.get(key):
+        st.caption("和上一個月的回測驗證版名單比較，列出要買進、續抱、賣出的股票"
+                   "（需要再讀一次上月的月營收與日線，約 10～30 秒）。")
+        if not st.button("產生換股清單", key="rev_rebal_btn"):
+            return
+        st.session_state[key] = True
+    try:
+        with st.spinner("正在計算上月名單..."):
+            prev_ym, prev = cached_previous_ranked(params, cur_ym, top_n, min_vol)
+    except Exception as e:                      # noqa: BLE001  ScreenerError／FinMind
+        st.error(f"無法取得上月名單：{e}")
+        return
+    tbl = services.rebalance_list(view, prev)
+    n = tbl["動作"].value_counts()
+    st.caption(f"本月（{cur_ym // 100}/{cur_ym % 100:02d} 營收）{len(view)} 檔 vs 上月（{prev_ym // 100}/{prev_ym % 100:02d} 營收）"
+               f"{len(prev)} 檔：買進 {n.get('買進', 0)}、續抱 {n.get('續抱', 0)}、賣出 {n.get('賣出', 0)}。"
+               f"換股日：{services.revenue_cutoff(cur_ym):%m/%d} 起第一個交易日開盤（回測假設）。")
+    st.dataframe(tbl, hide_index=True, column_config={
+        "本月排名": st.column_config.NumberColumn(format="%d"), "上月排名": st.column_config.NumberColumn(format="%d")})
+
+
 def display_monthly_revenue_results():
     st.header("📈 月營收強勢股（本機計算）")
     params = st.session_state.get('params_rev', asdict(RevenueParams()))
@@ -237,12 +292,27 @@ def display_monthly_revenue_results():
         name_idx = rest.index('名稱')
         scraped_df = scraped_df[rest[:name_idx + 1] + kdi + rest[name_idx + 1:]]
 
-        st.dataframe(scraped_df, column_config=KDI_COLUMN_CONFIG)
+        # 20 日均量（張）：和回測相同，用換股日（次月 11 日起第一個交易日）以前的 20 日；還沒到換股日就用到今天為止
+        codes = scraped_df['代碼'].astype(str).str.strip()
+        cur_ym = max((services.parse_ym(v) or 0) for v in scraped_df['營收月份'])
+        cutoff = services.revenue_cutoff(cur_ym)
+        today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+        before = min(cutoff, today + pd.Timedelta(days=1))
+        vol20 = {c: vol20_asof(c, before) for c in codes}
+        scraped_df['20日均量(張)'] = codes.map(lambda c: round(vol20[c]) if vol20.get(c) is not None else np.nan)
+        if today < cutoff:
+            st.warning(f"⏳ {cur_ym // 100}/{cur_ym % 100:02d} 月營收要到 {cutoff:%m/%d} 才確定全部公告（法定 10 日前），"
+                       "目前名單只含已公告的公司；回測是在 11 日起第一個交易日換股。")
+
+        view, mode, top_n, min_vol = _ranked_view(scraped_df, vol20, before)
+        st.dataframe(view, column_config=KDI_COLUMN_CONFIG, hide_index=True)
+        if mode == MODE_RANKED:
+            _render_rebalance(params, cur_ym, view, top_n, min_vol)
 
         # ── 整合遠端視覺化服務：直接在本地產生統計卡片與圖表 ──
-        display_monthly_revenue_visualization(scraped_df)
+        display_monthly_revenue_visualization(view)
 
-        render_chart_picker([(str(r.代碼).strip(), str(r.名稱).strip()) for r in scraped_df.itertuples()
+        render_chart_picker([(str(r.代碼).strip(), str(r.名稱).strip()) for r in view.itertuples()
                              if str(r.代碼).strip() not in ('', 'nan')], key="rev")
     else:
         st.warning("目前沒有符合全部條件的股票。")

@@ -7,8 +7,9 @@ from plotly.subplots import make_subplots
 from kline_chart import make_kline_figure
 from stock_information_plot import get_stock_code
 from viz import SERIES, legend_top
-from views.common import (_cached_price_history, _fig_from_cache, cached_financial_snapshot, cached_plot_revenue,
-                          cached_plot_shareholders, render_stock_chart)
+import institutional
+from views.common import (_cached_price_history, _fig_from_cache, cached_financial_snapshot, cached_institutional,
+                          cached_plot_revenue, cached_plot_shareholders, cached_shareholding, render_stock_chart)
 
 
 def display_single_stock_analysis(stock_identifier: str):
@@ -23,7 +24,8 @@ def display_single_stock_analysis(stock_identifier: str):
         stock_name = stock_info.name if stock_info else stock_code
         st.subheader(f"{stock_name} ({stock_code})")
         
-        tab1, tab_k, tab2, tab3, tab4 = st.tabs(["技術分析", "日K線", "月營收趨勢", "大戶股權變化", "季報指標"])
+        tab1, tab_k, tab2, tab3, tab_inst, tab4 = st.tabs(
+            ["技術分析", "日K線", "月營收趨勢", "大戶股權變化", "三大法人", "季報指標"])
         with tab1:
             render_stock_chart(stock_code, stock_name, key=f"tech_{stock_code}")
         with tab_k:
@@ -42,6 +44,8 @@ def display_single_stock_analysis(stock_identifier: str):
                     st.plotly_chart(_fig_from_cache(shareholder_json), width="stretch", key=f"holders_{stock_code}")
                 else:
                     st.error(f"無法生成大戶股權圖: {shareholder_error}")
+        with tab_inst:
+            render_institutional(stock_code, stock_name)
         with tab4:
             render_financial_snapshot(stock_code)
 
@@ -68,6 +72,59 @@ def render_kline(stock_code: str, stock_name: str):
     st.caption("紅漲綠跌；藍線 20EMA、棕線 60EMA；灰色橫條為區間分價量（每根K棒的量平均分配到最高～最低價）；"
                "橘色虛線間的色帶為價值區（VAL～VAH，區間 70% 成交量所在價格帶，深灰橫條），紫線為 POC（量最大價位）；"
                "成交量單位：張；KD(9,3,3) 虛線為 20／80；MACD(12,26,9) 柱為 DIF−MACD，紅正綠負")
+
+
+def _signed(v) -> str:
+    return f"{v:+,.0f}"
+
+
+def _streak_text(n: int) -> str:
+    return "—" if n == 0 else f"連{'買' if n > 0 else '賣'} {abs(n)} 日"
+
+
+@st.fragment
+def render_institutional(stock_code: str, stock_name: str):
+    """三大法人：摘要數字＋收盤價與累計買賣超＋每日買賣超。st.fragment：切換區間只重畫這一塊。"""
+    days = st.radio("區間", [60, 120], format_func=lambda d: f"近 {d} 個交易日", horizontal=True,
+                    key=f"inst_d_{stock_code}")
+    try:
+        with st.spinner("正在讀取三大法人買賣超（FinMind）..."):
+            net = cached_institutional(stock_code, 120).tail(days)
+    except Exception as e:                      # noqa: BLE001  FinMindError
+        st.error(f"無法取得三大法人資料：{e}")
+        return
+    try:
+        holding = cached_shareholding(stock_code)
+    except Exception:                           # noqa: BLE001  持股比抓不到不影響買賣超
+        holding = None
+    s = institutional.summarize(net, holding)
+    st.caption(f"資料日期 {s['資料日期']}；單位：張；外資含外資自營商、自營商含避險；資料來源：FinMind")
+    c = st.columns(4)
+    for col, who in zip(c, ("外資", "投信", "自營商", "合計")):
+        d = s["法人"][who]
+        col.metric(f"{who}　今日", _signed(d["今日"]), f"近5日 {_signed(d['近5日'])}", delta_color="off")
+        col.caption(f"近20日 {_signed(d['近20日'])}　{_streak_text(d['連續天數'])}")
+    extra = []
+    if "外資持股比(%)" in s:
+        chg = s.get("外資持股比20日變化(百分點)")
+        extra.append(f"外資持股比 **{s['外資持股比(%)']}%**" + (f"（20 日 {chg:+.2f} 百分點）" if chg is not None else ""))
+    for who in ("外資", "投信"):
+        k = f"{who}近20日買超占股本(%)"
+        if k in s:
+            extra.append(f"{who}近 20 日買賣超占股本 {s[k]:+.3f}%")
+    if extra:
+        st.markdown("　｜　".join(extra))
+    for sig in s["signals"]:
+        st.info(f"📌 {sig}")
+    close = None
+    try:
+        close = _cached_price_history(stock_code)["close"]
+    except Exception:                           # noqa: BLE001  沒有股價仍可畫買賣超
+        pass
+    fig = institutional.plot_institutional(net, close, f"{stock_name} {stock_code} 三大法人買賣超")
+    st.plotly_chart(fig, width="stretch", key=f"inst_{stock_code}_{days}")
+    st.caption("上圖：灰線收盤價（左軸）、藍線外資累計、琥珀線投信累計（右軸，從區間第一天起算）；"
+               "下圖：每日買賣超（藍外資、琥珀投信、紫自營商）")
 
 
 def _metric_delta(v, unit):

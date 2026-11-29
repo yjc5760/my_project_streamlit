@@ -16,6 +16,9 @@
     .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --poc-filter         # 正式交易也加第 9 條件
     .venv-mcp\\Scripts\\python backtest_103.py run --source yahoo --workers 1          # 不平行（預設自動用多核心，結果相同）
 
+    # 大盤濾網：每次 run 都會附「大盤濾網」（summary.json），依訊號日收盤的大盤狀態分組
+    .venv-mcp\\Scripts\\python backtest_103.py fetch-index    # 抓加權指數到 .cache/bt103/taiex.csv（需網路；沒抓只用全市場等權指數）
+
 設計：
 - 訊號：第 t 天收盤後依 8 個條件選出；第 t+1 天開盤買進。開盤即漲停（≥ 昨收 × 1.095）視為買不到。
 - 報酬用還原價（除權息、面額變更、減資）計算；訊號本身用原始價（和實際選股時看到的一致）。
@@ -410,6 +413,23 @@ def simulate_rule(adj: pd.DataFrame, e: int, stop, tp, hold: int):
     return c[last] / entry - 1 - COST, last, "到期"
 
 
+PORT_RULES = (("持有10日", None, 10), ("停損8%＋持有20日", 8, 20))   # 投組模擬用的出場方式（名稱, 停損%, 天數）
+
+
+def trade_path(o: np.ndarray, c: np.ndarray, e: int, x: int, exit_px: float | None = None) -> np.ndarray:
+    """
+    一筆交易從進場日 e（開盤買）到出場日 x（含）的每日報酬：第一天 收盤/開盤、之後 收盤/前一日收盤；
+    exit_px＝出場價（停損停利），None＝出場日收盤。來回成本在進場日扣除。
+    """
+    px = c[e:x + 1].astype(float).copy()
+    if exit_px is not None:
+        px[-1] = exit_px
+    prev = np.r_[o[e], px[:-1]]
+    r = px / prev - 1
+    r[0] -= COST
+    return r
+
+
 def _stats(r: np.ndarray) -> dict:
     r = r[~np.isnan(r)]
     if len(r) == 0:
@@ -469,6 +489,7 @@ def _process_stock(code: str, folder: Path, source: str, p, t_start, t_end, spli
     if raw is None or len(raw) < 130:
         return None
     trades, bench_parts, ablation_rows = [], [], []
+    paths: dict[str, list] = {name: [] for name, *_ in PORT_RULES}
     poc_rows: dict[str, list] = {}
     n_skip_limit = n_taint = n_taint_stock = 0
     cond = conditions_103(raw, p)
@@ -488,7 +509,10 @@ def _process_stock(code: str, folder: Path, source: str, p, t_start, t_end, spli
         fwd[ent[ok] - 1] = ac[ex[ok]] / ao[ent[ok]] - 1 - COST
         fwd[taint] = np.nan
         b[H] = fwd
-    bench_parts.append(pd.DataFrame({f"b{H}": b[H] for H in b}, index=dates))
+    d1 = np.full(len(ac), np.nan)                             # 還原收盤日報酬（全市場等權指數用）
+    d1[1:] = ac[1:] / ac[:-1] - 1
+    d1[taint] = np.nan
+    bench_parts.append(pd.DataFrame({**{f"b{H}": b[H] for H in b}, "d1": d1}, index=dates))
     # POC 比較：各版本訊號 → 隔日開盤進場、持有 5／10／20 日（含成本；開盤漲停、疑似錯誤資料剔除）
     in_rng = (dates >= t_start) & (dates <= t_end)
     tradable = np.zeros(len(dates), bool)
@@ -540,7 +564,14 @@ def _process_stock(code: str, folder: Path, source: str, p, t_start, t_end, spli
         for k in ("red_k", "vol_lots", "ma60_dev", "day_k", "day_d", "week_k"):
             rec[k] = cond[k].iloc[t]
         trades.append(rec)
-    return trades, bench_parts, ablation_rows, poc_rows, n_skip_limit, n_taint, n_taint_stock
+        for name, stop, hold in PORT_RULES:                       # 投組模擬：每日報酬路徑（與 trades 同順序）
+            res = simulate_rule(adj, e, stop, None, hold)
+            if res is None:
+                paths[name].append(None)
+                continue
+            exit_px = (res[0] + COST + 1) * ao[e]
+            paths[name].append((dates[e:res[1] + 1].to_numpy(), trade_path(ao, ac, e, res[1], exit_px)))
+    return trades, bench_parts, ablation_rows, poc_rows, n_skip_limit, n_taint, n_taint_stock, paths
 
 
 def _auto_workers() -> int:
@@ -572,6 +603,7 @@ def run(start: str, end: str | None = None, source: str = "finmind",
     t_start, t_end = pd.Timestamp(start), pd.Timestamp(end) if end else pd.Timestamp.max
 
     trades, bench_parts, ablation_rows = [], [], []
+    paths: dict[str, list] = {name: [] for name, *_ in PORT_RULES}
     poc_rows: dict[str, list] = {}
     n_stock = n_skip_limit = n_taint = n_taint_stock = 0
     todo = [f.name[:4] for f in sorted(folder.glob("*.csv.gz")) if codes is None or f.name[:4] in codes]
@@ -581,8 +613,10 @@ def run(start: str, end: str | None = None, source: str = "finmind",
         if res is None:
             continue
         n_stock += 1
-        tr, bp, ab, pr, n_lim, n_tnt, n_tnt_stock = res
+        tr, bp, ab, pr, n_lim, n_tnt, n_tnt_stock, pa = res
         trades += tr
+        for name in paths:
+            paths[name] += pa[name]
         bench_parts += bp
         ablation_rows += ab
         for name, parts in pr.items():
@@ -592,9 +626,15 @@ def run(start: str, end: str | None = None, source: str = "finmind",
         n_taint_stock += n_tnt_stock
 
     T = pd.DataFrame(trades)
-    B = pd.concat(bench_parts).groupby(level=0).mean()               # 每個訊號日：全市場等權重
-    B = B[(B.index >= t_start) & (B.index <= t_end)]
+    B_all = pd.concat(bench_parts).groupby(level=0).mean()           # 每個訊號日：全市場等權重
+    B = B_all[(B_all.index >= t_start) & (B_all.index <= t_end)]
+    regime_frames = market_regimes(B_all)
+    if not T.empty:
+        T = add_regime_columns(T, regime_frames)
     T.to_csv(out_dir / "trades.csv", index=False, encoding="utf-8-sig")
+    B.drop(columns="d1").to_csv(out_dir / "bench.csv", index_label="date")
+    pd.DataFrame({name: R["close"] for name, R in regime_frames.items()}).to_csv(
+        out_dir / "market_index.csv", index_label="date")
     summary = {"資料來源": source, "期間": [start, end or str(B.index.max().date())], "股票池": n_stock,
                "訊號數": int(len(T) + n_skip_limit + n_taint), "開盤漲停買不到": n_skip_limit,
                "資料疑似錯誤剔除": n_taint, "有疑似錯誤的股票數": n_taint_stock, "可交易筆數": int(len(T)),
@@ -647,15 +687,25 @@ def run(start: str, end: str | None = None, source: str = "finmind",
     summary["條件拆解(持有10日)"] = abl
     summary["POC 比較"] = poc_compare(poc_rows, B, out_dir)
     # 投組模擬：每筆訊號等權重、同時持有不限檔數；沒有部位的日子報酬 0
-    summary["投組模擬"] = {name: portfolio(T, name) for name in ("持有10日", "停損8%＋持有20日")}
+    port_ctx = {"paths": paths, "calendar": B_all.index}
+    variants = [("全額等權", None), (f"每筆1/{PORT_SLOTS}", PORT_SLOTS)]
+    summary["投組模擬"] = {f"{name}｜{vn}": portfolio(T, name, slots=k, **port_ctx)
+                       for name, *_ in PORT_RULES for vn, k in variants}
+    summary["投組模擬說明"] = PORT_NOTE
+    pd.DataFrame({f"{name}｜{vn}": equity_curve(T, name, slots=k, **port_ctx)
+                  for name, *_ in PORT_RULES for vn, k in variants}).to_csv(out_dir / "equity.csv", index_label="date")
+    summary["大盤濾網"] = {name: regime_compare(T, B, R, port_ctx) for name, R in regime_frames.items()}
     with open(out_dir / "summary.json", "w", encoding="utf-8") as fh:
         json.dump(summary, fh, ensure_ascii=False, indent=1, default=str)
     return summary
 
 
+POC_TRADES_MAX = 20000      # 訊號數不超過這個的 POC 版本另存逐筆到 poc_trades.csv
+
+
 def poc_compare(poc_rows: dict, B: pd.DataFrame, out_dir: Path) -> dict:
     """各版本：訊號數、持有 5／10／20 日的勝率與報酬，以及相對同日全市場的超額報酬。"""
-    res, flat = {}, []
+    res, flat, keep = {}, [], []
     order = ["103 原始 8 條件", "103 + POC", "103 核心（無 POC）", "POC + 103 核心",
              "POC + 103 核心 + POC在低檔", "POC 單獨"]
     for name in order:
@@ -676,40 +726,175 @@ def poc_compare(poc_rows: dict, B: pd.DataFrame, out_dir: Path) -> dict:
             row[f"{H}日超額平均(%)"] = round(float((r[ok] - b[ok]).mean() * 100), 2) if ok.any() else None
             row[f"{H}日贏過全市場(%)"] = round(float((r[ok] > b[ok]).mean() * 100), 1) if ok.any() else None
         g["年"] = pd.to_datetime(g["訊號日"]).dt.year
-        row["逐年10日超額平均(%)"] = {
-            int(y): round(float(np.nanmean(gg["r10"].to_numpy() - B.reindex(gg["訊號日"])["b10"].to_numpy()) * 100), 2)
-            for y, gg in g.groupby("年")}
+        for H in (10, 20):
+            row[f"逐年{H}日超額平均(%)"] = {
+                int(y): round(float(np.nanmean(gg[f"r{H}"].to_numpy() - B.reindex(gg["訊號日"])[f"b{H}"].to_numpy()) * 100), 2)
+                for y, gg in g.groupby("年")}
+        if len(g) <= POC_TRADES_MAX:                                      # 訊號少的版本另存逐筆，供逐年／集中度分析
+            keep.append(g.assign(版本=name, b10=bm["b10"].to_numpy(), b20=bm["b20"].to_numpy()))
         res[name] = row
         flat.append({"版本": name, **{k: v for k, v in row.items() if not isinstance(v, dict)}})
     if flat:
         pd.DataFrame(flat).to_csv(out_dir / "poc_compare.csv", index=False, encoding="utf-8-sig")
+    if keep:
+        pd.concat(keep, ignore_index=True).drop(columns="年").to_csv(
+            out_dir / "poc_trades.csv", index=False, encoding="utf-8-sig")
     return res
 
 
-def portfolio(T: pd.DataFrame, rule: str) -> dict:
-    """用每筆交易的進出場日與報酬，近似成等權重投組（報酬在持有期間平均分攤）。"""
-    days = T[rule + "_天數"] if rule + "_天數" in T else None
-    if days is None:                                                      # 固定持有欄位
-        H = int(re.search(r"(\d+)", rule).group(1))
-        ret, nd = T[f"持有{H}日(%)"] / 100, pd.Series(H, index=T.index)
-    else:
-        ret, nd = T[rule] / 100, days
-    ok = ret.notna() & nd.notna()
-    idx = pd.bdate_range(T["進場日"].min(), pd.Timestamp(T["進場日"].max()) + pd.Timedelta(days=120))
-    daily_sum = pd.Series(0.0, index=idx)
-    count = pd.Series(0.0, index=idx)
-    for (ent, r, n) in zip(pd.to_datetime(T.loc[ok, "進場日"]), ret[ok], nd[ok]):
-        rng = pd.bdate_range(ent, periods=int(n))
-        g = (1 + r) ** (1 / n) - 1
-        daily_sum[rng] += g
-        count[rng] += 1
-    port = (daily_sum / count.replace(0, np.nan)).fillna(0)
+# ──────────────────────────────────────────────────────────────────────────────
+# 大盤濾網
+# ──────────────────────────────────────────────────────────────────────────────
+EW_INDEX = "全市場等權指數"
+TAIEX_INDEX = "加權指數"
+
+
+def market_regimes(B_all: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """可用的大盤指數 → 每日大盤狀態。加權指數有抓才有（排第一個，作為 trades.csv 的大盤狀態欄位）。"""
+    from market_regime import equal_weight_index, load_taiex, regimes
+    out = {}
+    taiex = load_taiex()
+    if taiex is not None and len(taiex) > 60:
+        out[TAIEX_INDEX] = regimes(taiex)
+    if "d1" in B_all:
+        out[EW_INDEX] = regimes(equal_weight_index(B_all["d1"]))
+    return out
+
+
+def _regime_at(R: pd.DataFrame, when: pd.Series | pd.DatetimeIndex) -> pd.DataFrame:
+    """訊號日收盤當下的大盤狀態（指數缺那天就沿用前一個交易日）。"""
+    return R.reindex(pd.DatetimeIndex(pd.to_datetime(when)), method="ffill")
+
+
+def add_regime_columns(T: pd.DataFrame, frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """在交易明細加上第一個指數的大盤狀態與各濾網（1＝符合、0＝不符合）。"""
+    from market_regime import FILTERS
+    if not frames:
+        return T
+    name, R = next(iter(frames.items()))
+    Rt = _regime_at(R, T["訊號日"])
+    T = T.copy()
+    T["大盤指數"] = name
+    T["大盤狀態"] = Rt["state"].to_numpy()
+    for label, col in FILTERS:
+        T[label] = Rt[col].to_numpy()
+    return T
+
+
+def _subset_stats(g: pd.DataFrame, B: pd.DataFrame, port_ctx: dict | None = None) -> dict:
+    """一組交易：持有 10／20 日的勝率、平均、超額，停損8%＋持有20日，等權投組。"""
+    row: dict = {"筆數": int(len(g))}
+    if g.empty:
+        return row
+    bm = B.reindex(pd.to_datetime(g["訊號日"]))
+    for H in (10, 20):
+        r = g[f"持有{H}日(%)"].to_numpy(dtype=float) / 100
+        b = bm[f"b{H}"].to_numpy(dtype=float)
+        ok = ~np.isnan(r) & ~np.isnan(b)
+        st = _stats(r)
+        row[f"{H}日勝率(%)"] = st.get("勝率(%)")
+        row[f"{H}日平均(%)"] = st.get("平均(%)")
+        row[f"{H}日中位數(%)"] = st.get("中位數(%)")
+        row[f"{H}日超額平均(%)"] = round(float((r[ok] - b[ok]).mean() * 100), 2) if ok.any() else None
+        row[f"{H}日贏過全市場(%)"] = round(float((r[ok] > b[ok]).mean() * 100), 1) if ok.any() else None
+    sl = _stats(g["停損8%＋持有20日"].to_numpy(dtype=float) / 100)
+    row["停損8%＋持有20日平均(%)"] = sl.get("平均(%)")
+    row["停損8%＋持有20日獲利因子"] = sl.get("獲利因子")
+    if port_ctx and len(g) >= 20:
+        pf = portfolio(g, "持有10日", slots=PORT_SLOTS, **port_ctx)      # 固定部位：不受訊號多寡影響權重
+        row["投組年化(%)"] = pf["年化報酬(%)"]
+        row["投組最大回撤(%)"] = pf["最大回撤(%)"]
+    return row
+
+
+def regime_compare(T: pd.DataFrame, B: pd.DataFrame, R: pd.DataFrame, port_ctx: dict | None = None) -> dict:
+    """
+    依訊號日收盤的大盤狀態分組比較：每個濾網的「符合／不符合」，以及多頭／盤整／空頭三態。
+    「同狀態全市場」＝回測期間落在該狀態的每一天、全部股票等權買進的 10 日平均報酬。
+    """
+    from market_regime import FILTERS, STATE_RULE, STATES
+    Rt = _regime_at(R, T["訊號日"])
+    Rb = _regime_at(R, B.index)
+    res = {"全部": _subset_stats(T, B, port_ctx), "濾網": {}, "大盤狀態": {}, "狀態定義": STATE_RULE}
+    for label, col in FILTERS:
+        v = Rt[col].to_numpy()
+        vb = Rb[col].to_numpy()
+        res["濾網"][label] = {}
+        for key, val in (("符合", 1.0), ("不符合", 0.0)):
+            row = _subset_stats(T.loc[v == val], B, port_ctx)
+            days = vb == val
+            row["天數比例(%)"] = round(float(days.mean() * 100), 1)
+            row["同狀態全市場10日平均(%)"] = round(float(np.nanmean(B["b10"].to_numpy()[days]) * 100), 2) if days.any() else None
+            res["濾網"][label][key] = row
+    st, stb = Rt["state"].to_numpy(), Rb["state"].to_numpy()
+    for s in STATES:
+        row = _subset_stats(T.loc[st == s], B, port_ctx)
+        days = stb == s
+        row["天數比例(%)"] = round(float(days.mean() * 100), 1)
+        row["同狀態全市場10日平均(%)"] = round(float(np.nanmean(B["b10"].to_numpy()[days]) * 100), 2) if days.any() else None
+        res["大盤狀態"][s] = row
+    return res
+
+
+def print_regime(s: dict) -> None:
+    for idx, rc in (s.get("大盤濾網") or {}).items():
+        cols = ["筆數", "10日勝率(%)", "10日平均(%)", "10日超額平均(%)", "20日超額平均(%)", "投組年化(%)", "投組最大回撤(%)"]
+        rows = {"全部": rc["全部"]}
+        for label, d in rc["濾網"].items():
+            rows[label + "：符合"] = d["符合"]
+            rows[label + "：不符合"] = d["不符合"]
+        for k, d in rc["大盤狀態"].items():
+            rows["狀態 " + k] = d
+        tbl = pd.DataFrame({k: {c: v.get(c) for c in cols} for k, v in rows.items()}).T
+        print(f"\n大盤濾網（{idx}；依訊號日收盤的大盤狀態分組）：")
+        print(tbl.to_string())
+
+
+PORT_SLOTS = 20             # 固定部位：每筆用 1/20 資金；同時超過 20 檔時平均分
+PORT_NOTE = (f"用每筆交易實際的每日還原價報酬計算、每日再平衡。全額等權＝資金每天平均分給當天所有部位（訊號少時集中在少數幾檔）；"
+             f"每筆 1/{PORT_SLOTS}＝每筆部位固定 1/{PORT_SLOTS} 資金、其餘現金（報酬 0），同時超過 {PORT_SLOTS} 檔時平均分。")
+
+
+def _daily_port(T: pd.DataFrame, rule: str, paths: dict, calendar: pd.DatetimeIndex,
+                slots: int | None) -> tuple[pd.Series, pd.Series] | None:
+    """每日投組報酬與持股數。slots=None：全額等權；slots=K：每筆 1/K 資金（超過 K 檔時 1/N）。"""
+    segs = [paths[rule][i] for i in T.index if i < len(paths[rule]) and paths[rule][i] is not None]
+    if not segs:
+        return None
+    d = pd.DatetimeIndex(np.concatenate([s_[0] for s_ in segs]))
+    r = np.concatenate([s_[1] for s_ in segs])
+    daily = pd.DataFrame({"r": r}, index=d).groupby(level=0)["r"].agg(["sum", "size"])
+    cal = calendar[(calendar >= daily.index.min()) & (calendar <= daily.index.max())].union(daily.index)
+    n = daily["size"]
+    denom = n if slots is None else np.maximum(n, slots)
+    port = (daily["sum"] / denom).reindex(cal).fillna(0.0)
+    return port, n.reindex(cal).fillna(0)
+
+
+def portfolio(T: pd.DataFrame, rule: str, paths: dict, calendar: pd.DatetimeIndex,
+              slots: int | None = None) -> dict:
+    """
+    投組模擬。paths[rule][i]＝第 i 筆交易（T 的 index）的 (日期陣列, 每日報酬陣列)；
+    calendar＝交易日曆（沒有部位的交易日報酬 0）；slots 見 _daily_port。
+    """
+    res = _daily_port(T, rule, paths, calendar, slots)
+    if res is None:
+        return {"年化報酬(%)": None, "最大回撤(%)": None, "有持股的天數比例(%)": None, "平均同時持股數": None}
+    port, count = res
+    cal = port.index
     eq = (1 + port).cumprod()
-    yrs = len(port) / 252
+    yrs = len(cal) / 252
     mdd = float((eq / eq.cummax() - 1).min())
     return {"年化報酬(%)": round(float(eq.iloc[-1] ** (1 / yrs) - 1) * 100, 1) if yrs > 0 else None,
             "最大回撤(%)": round(mdd * 100, 1), "有持股的天數比例(%)": round(float((count > 0).mean() * 100), 1),
             "平均同時持股數": round(float(count[count > 0].mean()), 1)}
+
+
+def equity_curve(T: pd.DataFrame, rule: str, paths: dict, calendar: pd.DatetimeIndex,
+                 slots: int | None = None) -> pd.Series:
+    """同 portfolio() 的投組淨值（起點 1），給畫圖用。"""
+    res = _daily_port(T, rule, paths, calendar, slots)
+    return pd.Series(dtype=float) if res is None else (1 + res[0]).cumprod()
 
 
 def main():
@@ -719,6 +904,8 @@ def main():
     f.add_argument("--start", default="2018-06-01")
     f.add_argument("--source", choices=["finmind", "yahoo"], default="finmind")
     sub.add_parser("compare", help="比對 FinMind 與 Yahoo 重疊股票的資料差異（離線）")
+    fi = sub.add_parser("fetch-index", help="抓加權指數日線到 .cache/bt103/taiex.csv（需網路，大盤濾網用）")
+    fi.add_argument("--start", default="2017-06-01")
     r = sub.add_parser("run", help="離線回測")
     r.add_argument("--start", default="2019-01-01")
     r.add_argument("--end", default=None)
@@ -733,6 +920,11 @@ def main():
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch_yahoo(a.start) if a.source == "yahoo" else fetch_all(a.start)
+    elif a.cmd == "fetch-index":
+        _load_token()
+        from market_regime import fetch_taiex
+        path = fetch_taiex(a.start)
+        print(f"加權指數：{path}（{len(pd.read_csv(path))} 天）")
     elif a.cmd == "compare":
         df = compare_sources()
         OUT.mkdir(parents=True, exist_ok=True)
@@ -753,6 +945,7 @@ def main():
             tbl = pd.DataFrame({k: {c: v.get(c) for c in cols} for k, v in s["POC 比較"].items()}).T
             print("\nPOC 比較（隔日開盤進場、含成本；超額＝減去同日全市場平均）：")
             print(tbl.to_string())
+        print_regime(s)
         print(f"結果：{OUT / (a.source + tag)}")
 
 

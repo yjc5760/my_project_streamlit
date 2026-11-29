@@ -8,6 +8,9 @@ import pandas as pd
 import plotly.io as pio
 import streamlit as st
 
+import finmind_client
+import institutional
+import market_regime
 import services
 from concentration_1day import fetch_stock_concentration_data
 from financial_snapshot import run_financial_snapshot
@@ -251,6 +254,89 @@ def cached_screen_quality(rev_params: dict, q_params: dict) -> dict:
 def cached_financial_snapshot(stock_id: str) -> dict:
     """季報指標（底層已有 1 天磁碟快取）；FinMind 失敗時拋出，不進快取。"""
     return run_financial_snapshot(stock_id)
+
+# --------------------------------------------------------------------------------
+# 三大法人（FinMind）：個股頁與選股結果表共用。失敗直接拋出，不進快取。
+# --------------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_institutional(stock_id: str, days: int = 120) -> pd.DataFrame:
+    return institutional.fetch_institutional(stock_id, days)
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_shareholding(stock_id: str) -> pd.DataFrame:
+    return institutional.fetch_shareholding(stock_id)
+
+
+def vol20_asof(stock_id: str, before: pd.Timestamp) -> float | None:
+    """before 以前 20 個交易日的平均成交量（張），用共用的日線快取；抓不到回傳 None。"""
+    try:
+        return services.vol20_lots_asof(_cached_price_history(stock_id), before)
+    except Exception:                           # noqa: BLE001  AnalysisError／FinMindError
+        return None
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_previous_ranked(params: dict, cur_ym: int, top_n: int, min_vol: float) -> tuple[int, pd.DataFrame]:
+    """上月的回測驗證版名單（月營收用公開資訊觀測站、均量用日線快取）。失敗拋出，不進快取。"""
+    return services.previous_ranked(params, cur_ym, _cached_price_history, top_n, min_vol)
+
+
+@st.cache_data(ttl=7200, show_spinner=False)
+def _taiex_close(bucket: str) -> pd.Series:
+    from datetime import date, timedelta
+    df = finmind_client.price_history("TAIEX", date.today() - timedelta(days=420), date.today())
+    return df["close"]
+
+
+def current_market_state() -> dict:
+    """目前大盤狀態（加權指數、FinMind）。抓不到回傳 {}（失敗不快取）。"""
+    try:
+        return market_regime.current_state(_taiex_close(time_bucket(1800, 3600)))
+    except Exception:                           # noqa: BLE001
+        return {}
+
+
+INST_COLUMNS = ["外資5日(張)", "投信5日(張)", "外資連續(日)", "投信連續(日)"]
+INST_COLUMN_CONFIG = {
+    "外資5日(張)": st.column_config.NumberColumn("外資5日(張)", format="%d", help="近 5 個交易日外資買賣超合計"),
+    "投信5日(張)": st.column_config.NumberColumn("投信5日(張)", format="%d", help="近 5 個交易日投信買賣超合計"),
+    "外資連續(日)": st.column_config.NumberColumn("外資連續(日)", format="%d", help="正＝連續買超天數、負＝連續賣超天數"),
+    "投信連續(日)": st.column_config.NumberColumn("投信連續(日)", format="%d", help="正＝連續買超天數、負＝連續賣超天數"),
+}
+INST_MAX_ROWS = 40          # 超過這個檔數就不自動附法人欄位（每檔 1 次 FinMind 查詢）
+
+
+def add_institutional_columns(df: pd.DataFrame, code_col: str = '代碼', name_col: str = '名稱') -> pd.DataFrame:
+    """在選股結果加上外資／投信近 5 日買賣超與連續天數（數字；抓不到為空白）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    codes = df[code_col].astype(str).str.strip().tolist()
+
+    def one(code):
+        try:
+            return institutional.table_columns(cached_institutional(code, 30))
+        except Exception:                       # noqa: BLE001  FinMind 失敗：該列留白
+            return None
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        rows = list(ex.map(one, codes))
+    df = df.copy()
+    for col in INST_COLUMNS:
+        df[col] = pd.Series([(r or {}).get(col) for r in rows], index=df.index, dtype='float64')
+    failed = [f"{n}({c})" for c, n, r in zip(codes, df[name_col], rows) if r is None]
+    if failed:
+        st.caption(f"⚠️ {len(failed)} 檔抓不到三大法人資料（欄位留白）：{'、'.join(failed)}")
+    return df
+
+
+def institutional_toggle(df: pd.DataFrame, key: str, code_col: str = '代碼', name_col: str = '名稱') -> pd.DataFrame:
+    """結果表上方的「附三大法人」開關；檔數太多時預設關閉。"""
+    on = st.toggle("附三大法人（外資／投信近 5 日、連續買賣超）", value=len(df) <= INST_MAX_ROWS,
+                   key=f"inst_{key}", help=f"每檔 1 次 FinMind 查詢；超過 {INST_MAX_ROWS} 檔預設關閉")
+    if not on or df.empty:
+        return df
+    with st.spinner("正在讀取三大法人買賣超（FinMind）..."):
+        return add_institutional_columns(df, code_col, name_col)
+
 
 # --------------------------------------------------------------------------------
 # 輔助函式

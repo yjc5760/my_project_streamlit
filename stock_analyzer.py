@@ -335,6 +335,7 @@ def analyze_stock(stock_id: str, days: int = 300, with_chart: bool = True,
                 'd': _last_valid(analyzer.indicators.get('d', [])),
                 'i_value': _last_valid(analyzer.indicators.get('I_value', [])),
                 'avg_vol_5': avg_volume_before_today(analyzer.price_data['Volume']),
+                'avg_vol_20': avg_volume_before_today(analyzer.price_data['Volume'], 20),
             },
         }
         if with_chart:
