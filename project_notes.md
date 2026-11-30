@@ -257,3 +257,9 @@
 - 實測新版 `mops.twse.com.tw` 之 `/nas/` 與 `/nas/STR/` 一律回 404，ajax 查詢回安全性頁面；`revenue_screener.py` 與 `earnings_materials.py` 改為僅用 `mopsov.twse.com.tw`，避免備援 404 誤判為缺月或白打請求。
 - `revenue_screener.py` 調整重試為 4 次（2/4/6 秒退避）並新增 `_problem_text` 彙整錯誤訊息；`earnings_materials.py` 新增 `_blocked` 判斷安全性／限流頁與 PDF 下載 5xx／連線失敗重試；同步更新 `tests/test_earnings_materials.py`。
 
+### 補充（同日）：月營收快照進版控供 Streamlit Cloud 使用
+- 解決 Streamlit Cloud 主機常在 MOPS TLS 握手被擋（`SSLV3_ALERT_HANDSHAKE_FAILURE`）的問題：
+  - `publish_backtests.py` 擴充產出 `data/mops_revenue/<年>.csv.gz`（2016 年起至最新應公告月份），並支援 `--revenue-only` 參數。
+  - `revenue_screener.py` 新增快照讀取（`snapshot_month`、`MOPS_SNAPSHOT=0` 可停用）與 `fetch_mops_month_live` 分離；`find_latest_month` 當最新月份連不上 MOPS 時改退回快照最新月份並在 `notes` 註明。
+  - `backtest_revenue.py` 改用 `fetch_mops_month_live` 確保歷史回測抓即時資料；更新 `README.md` 說明與每月 13 日後更新流程；新增 `tests/test_mops_snapshot.py`。
+

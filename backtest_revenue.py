@@ -109,8 +109,7 @@ def fetch_mops_history(start_year: int = 2015, refresh_recent: int = 2) -> list[
             got.append(ym)
             continue
         try:
-            df = rs.fetch_mops_month.__wrapped__(ym // 100, ym % 100) if hasattr(rs.fetch_mops_month, "__wrapped__") \
-                else rs.fetch_mops_month(ym // 100, ym % 100)
+            df = rs.fetch_mops_month_live(ym // 100, ym % 100)        # 一律即時抓，不讀進版控的快照
         except rs.ScreenerError as e:                     # 單月失敗不中斷，下次 fetch 會續抓
             print(f"  {ym // 100}/{ym % 100:02d}：{e}", flush=True)
             continue

@@ -21,12 +21,15 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -45,6 +48,13 @@ if hasattr(sys.stdout, "reconfigure"):
 # 拿它當備援會把 mopsov 的暫時性失敗變成「檔案不存在」，誤報缺月。
 MOPS_HOSTS = ["https://mopsov.twse.com.tw"]
 MARKETS = {"sii": "上市", "otc": "上櫃"}
+
+# 進版控的月營收快照（publish_backtests.py 由本機產生，每年一檔）。過去月份讀快照，
+# 只有快照沒有的月份才即時連 MOPS——Streamlit Cloud 的主機常被 MOPS 在 TLS 握手就擋掉。
+# 設環境變數 MOPS_SNAPSHOT=0 可停用（一律即時抓）。
+SNAPSHOT_DIR = Path(__file__).resolve().parent / "data" / "mops_revenue"
+_snap_cache: dict[int, tuple[float, dict]] = {}
+_snap_lock = threading.Lock()
 
 
 @dataclass
@@ -188,10 +198,42 @@ def _fetch_market(roc: int, month: int, mk: str, problems: list, failed: list) -
     return frames
 
 
+def _snapshot_year(year: int) -> dict[int, pd.DataFrame]:
+    f = SNAPSHOT_DIR / f"{year}.csv.gz"
+    if not f.exists():
+        return {}
+    mtime = f.stat().st_mtime
+    with _snap_lock:
+        hit = _snap_cache.get(year)
+        if hit and hit[0] == mtime:
+            return hit[1]
+    df = pd.read_csv(f, dtype={"code": str, "name": str, "market": str})
+    by_ym = {int(ym): g.reset_index(drop=True) for ym, g in df.groupby("ym")}
+    with _snap_lock:
+        _snap_cache[year] = (mtime, by_ym)
+    return by_ym
+
+
+def snapshot_month(year: int, month: int) -> pd.DataFrame | None:
+    """快照裡的某年月彙總表；沒有（或停用快照）回傳 None。"""
+    if os.getenv("MOPS_SNAPSHOT", "1") == "0":
+        return None
+    g = _snapshot_year(year).get(year * 100 + month)
+    return None if g is None or g.empty else g.copy()
+
+
 @memoize_ttl(_mops_ttl, maxsize=256)
 def fetch_mops_month(year: int, month: int) -> pd.DataFrame:
+    """某年月的上市＋上櫃營收彙總：快照有就用快照，否則即時抓 MOPS。"""
+    snap = snapshot_month(year, month)
+    if snap is not None:
+        return snap
+    return fetch_mops_month_live(year, month)
+
+
+def fetch_mops_month_live(year: int, month: int) -> pd.DataFrame:
     """
-    抓某年月的上市＋上櫃營收彙總。尚未公告時回傳空表。
+    即時抓 MOPS 某年月的上市＋上櫃營收彙總（不經快照、不快取）。尚未公告時回傳空表。
     抓取失敗、或「應該已公告」的月份卻有市場抓到空表（MOPS 偶發回空頁）時，
     重試一次仍不行就拋 ScreenerError——例外不寫入快取，下次按鈕會重抓，
     不會再把抓不到誤判成「缺少某月彙總表」。
@@ -229,13 +271,27 @@ def _shift(ym: int, k: int) -> int:
     return (idx // 12) * 100 + idx % 12 + 1
 
 
-def find_latest_month(as_of: date, max_back: int = 3) -> int:
-    """全市場最新有公告的月份（從 as_of 前一個月往回找），回傳 yyyymm。"""
+def find_latest_month(as_of: date, max_back: int = 3, notes: list | None = None) -> int:
+    """
+    全市場最新有公告的月份（從 as_of 前一個月往回找），回傳 yyyymm。
+    較新的月份連不上 MOPS 時，改用更早一個有資料（通常來自快照）的月份，並在 notes 留說明。
+    """
     cur = as_of.year * 100 + as_of.month
+    failed: list[tuple[int, ScreenerError]] = []
     for k in range(1, max_back + 1):
         ym = _shift(cur, -k)
-        if not fetch_mops_month(ym // 100, ym % 100).empty:
+        try:
+            df = fetch_mops_month(ym // 100, ym % 100)
+        except ScreenerError as e:
+            failed.append((ym, e))
+            continue
+        if not df.empty:
+            if failed and notes is not None:
+                notes.append(f"公開資訊觀測站暫時連不上，無法確認 {'、'.join(_ym_txt(y) for y, _ in failed)} "
+                             f"的營收，暫以 {_ym_txt(ym)} 為最新月份；稍後重新整理即可再試。")
             return ym
+    if failed:
+        raise failed[0][1]
     raise ScreenerError(f"公開資訊觀測站找不到 {as_of} 之前 {max_back} 個月內的營收彙總表")
 
 
@@ -440,8 +496,10 @@ def screen_revenue(as_of=None, params: RevenueParams | None = None, max_workers:
                    with_quotes: bool = True) -> RevenueResult:
     p = params or RevenueParams()
     as_of = _to_date(as_of)
-    year, last_month = divmod(find_latest_month(as_of), 100)
+    pre_notes: list = []
+    year, last_month = divmod(find_latest_month(as_of, notes=pre_notes), 100)
     matches, detail, loaded, n_universe, notes = screen_month(year, last_month, p, max_workers, progress_cb)
+    notes = pre_notes + notes
     errors: dict = {}
 
     if with_quotes and len(matches):

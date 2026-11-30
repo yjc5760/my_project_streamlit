@@ -211,7 +211,7 @@ MCP Server 啟動時、以及每次存圖或下載法說會簡報後，會依 `o
 |---|---|
 | 上市每日行情 | 臺灣證券交易所 |
 | 上櫃每日行情 | 證券櫃檯買賣中心 |
-| 月營收彙總 | 公開資訊觀測站 |
+| 月營收彙總 | 公開資訊觀測站（過去月份讀進版控的快照 `data/mops_revenue/`，見下） |
 | 個股日線、月營收圖 | [FinMind](https://finmindtrade.com/) |
 | 籌碼集中度 | peicheng 籌碼集中度排行 |
 | 漲幅排行 | Yahoo 奇摩股市 |
@@ -249,6 +249,18 @@ MCP Server 啟動時、以及每次存圖或下載法說會簡報後，會依 `o
 另輸出 `bench.csv`（每日全市場基準報酬）、`market_index.csv`（大盤指數），給 Streamlit 回測頁使用。
 `poc_trades.csv`：POC 比較中訊號數不超過 2 萬筆的版本（如「103 原始 8 條件」「103 + POC」）的逐筆報酬與同日基準，供逐年／集中度分析。
 
+
+## Streamlit Cloud 用的資料（本機產生、進版控）
+
+Streamlit Cloud 的主機常被公開資訊觀測站在 TLS 握手就擋掉（`SSLV3_ALERT_HANDSHAKE_FAILURE`），而回測結果只在本機產生，所以這兩份資料由本機放進版控：
+
+```
+.venv-mcp\Scripts\python publish_backtests.py                # 回測結果＋月營收快照
+.venv-mcp\Scripts\python publish_backtests.py --revenue-only # 只更新月營收快照
+```
+
+- `data/mops_revenue/<年>.csv.gz`：2016 年起每月的上市櫃營收彙總表。選股時快照有的月份直接讀，沒有的才即時連 MOPS；最新月份連不上時退回快照最新月份並在畫面上註明。**每月 13 日後跑一次 `--revenue-only` 並 commit**，雲端才有新月份。來源優先用 `backtest_revenue.py fetch` 的本機快取，沒有才即時抓。設 `MOPS_SNAPSHOT=0` 可停用快照。
+- `backtest_results/`：「回測結果」頁面讀的回測輸出（本機有 `mcp_output/` 時優先讀本機）。
 
 ## 月營收／四條件選股回測
 
