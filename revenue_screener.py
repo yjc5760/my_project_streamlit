@@ -108,17 +108,29 @@ def _decode(content: bytes) -> str:
     return content.decode("utf-8", errors="replace")
 
 
-def _fetch_mops_file(path: str, problems: list) -> pd.DataFrame | None:
-    """None = 連線失敗；空表 = 檔案不存在或無資料。"""
-    for host in MOPS_HOSTS:
-        try:
-            r = requests.get(host + path, headers={"User-Agent": UA}, timeout=30)
-            if r.status_code == 404:
-                return pd.DataFrame()
-            r.raise_for_status()
-            return parse_mops_t21sc03(_decode(r.content))
-        except requests.RequestException as e:
-            problems.append(f"{host}{path}: {e}")
+def _fetch_mops_file(path: str, problems: list, attempts: int = 3) -> pd.DataFrame | None:
+    """
+    None = 抓取失敗（連線錯誤，或回應不是彙總表，例如限流／安全性頁面）；
+    空表 = 檔案不存在（404）或官方頁面明確「查無資料」（尚未公告）。
+    有效的回應（含尚未公告）一定有「營業收入統計表」標題；沒有就當失敗重試，
+    不能當成「沒資料」——否則會被誤判為缺月並快取 30 分鐘。
+    """
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(1.5 * attempt)
+        for host in MOPS_HOSTS:
+            try:
+                r = requests.get(host + path, headers={"User-Agent": UA}, timeout=30)
+                if r.status_code == 404:
+                    return pd.DataFrame()
+                r.raise_for_status()
+                text = _decode(r.content)
+                if "營業收入統計表" not in text:
+                    problems.append(f"{host}{path}: 回應不是營收彙總表（可能被限流，{len(r.content)} bytes）")
+                    continue
+                return parse_mops_t21sc03(text)
+            except requests.RequestException as e:
+                problems.append(f"{host}{path}: {e}")
     return None
 
 
@@ -145,22 +157,27 @@ def fetch_mops_month(year: int, month: int) -> pd.DataFrame:
     尚未公告或不存在時回傳空表。
     """
     roc = year - 1911
-    frames, problems, n_files = [], [], 0
+    frames, problems, failed, n_files = [], [], [], 0
     for mk, label in MARKETS.items():
         got_any = False
         for suffix in ("_0", "_1", ""):
             if suffix == "" and got_any:
                 break
             n_files += 1
-            got = _fetch_mops_file(f"/nas/t21/{mk}/t21sc03_{roc}_{month}{suffix}.html", problems)
+            path = f"/nas/t21/{mk}/t21sc03_{roc}_{month}{suffix}.html"
+            got = _fetch_mops_file(path, problems)
             time.sleep(0.2)
-            if got is not None and not got.empty:
+            if got is None:
+                failed.append(path)
+            elif not got.empty:
                 got["market"] = label
                 frames.append(got)
                 got_any = True
+    if failed:
+        # 任一檔抓失敗就整月失敗（不回傳缺漏的資料，也不寫入快取），下次按鈕會重抓
+        raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} 營收彙總表抓取失敗"
+                            f"（{len(failed)} 個檔案），請稍後重試：{problems[-1] if problems else failed[0]}")
     if not frames:
-        if len(problems) >= n_files * len(MOPS_HOSTS):         # 每個檔案所有 host 都連不上
-            raise ScreenerError(f"公開資訊觀測站連線失敗：{problems[0]}")
         return pd.DataFrame()
     df = pd.concat(frames, ignore_index=True).drop_duplicates("code")
     df["ym"] = year * 100 + month

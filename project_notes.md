@@ -229,3 +229,23 @@
 ### 補充（同日 14:00）：第④關現金流資料補齊（572 檔全抓）
 - 四條件（②③④）：年化 46.3% → 34.2%、年化超額 +29.0 → +16.9、t 2.06 → 1.42、95% 區間 [−0.48%, 3.58%] 含 0、正超額 5/8 年，平均 3.7 檔、回撤 −40.9%。原本較好的數字部分來自缺資料（缺現金流視為未通過，少了 25% 候選）。結論：④ 沒有穩定增加優勢，不採用。
 - 排名版不受影響（不用現金流）。依大盤狀態，「前20＋均量」在加權指數多頭／盤整／空頭的月超額都是正的（+2.34／+0.84／+1.42%），不需要大盤濾網。
+
+
+## 2026-11-30 收工
+
+### 完成事項
+1. **MOPS 月營收抓取防護 (`revenue_screener.py`)**：
+   - `_fetch_mops_file` 新增重試機制（預設 3 次，含退避延遲）與內容驗證（確認回應含「營業收入統計表」標題），避免被限流或安全性頁面誤判為無資料而快取 30 分鐘。
+   - `fetch_mops_month` 改為任一檔案抓取失敗即整月失敗並拋出 `ScreenerError`，不回傳缺漏資料也不寫入快取。
+2. **回測結果打包進版控供 Streamlit Cloud 顯示 (`publish_backtests.py`, `views/backtest.py`, `backtest_results/`)**：
+   - 新增 `publish_backtests.py`：將本機 `mcp_output/` 內的 `backtest_103` 與 `backtest_revenue` 結果複製並壓縮為 `.csv.gz`（`mtime=0`）至 `backtest_results/`。
+   - 更新 `views/backtest.py`：優先讀取本機 `mcp_output/`，無本機結果時改讀 `backtest_results/`，並支援讀取 `.csv.gz`。
+   - 產出並準備提交 `backtest_results/`（含 `backtest_103` 各版本與 `backtest_revenue`）。
+
+### 下一步
+- Commit 並 Push 本次變更後，於 Streamlit Cloud 確認「回測結果」頁面可正常讀取 `backtest_results/`。
+- 觀察 MOPS 月營收抓取在月初公告尖峰時的重試與錯誤提示表現。
+
+### 踩坑
+- MOPS 若回傳限流或安全性提示頁（HTTP 200 但非營收彙總表），舊版會直接解析為空表並快取；需檢查頁面標題字串才能區分「尚未公告」與「異常回應」。
+

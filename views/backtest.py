@@ -1,4 +1,9 @@
-"""策略回測結果：讀 backtest_103.py 產生的 mcp_output/backtest_103/<版本>/（不在畫面上跑回測）。"""
+"""
+策略回測結果：讀 backtest_103.py／backtest_revenue.py 的輸出（不在畫面上跑回測）。
+
+優先讀本機 mcp_output/（剛跑完的最新結果，不進版控）；沒有時讀 backtest_results/
+（publish_backtests.py 複製進版控的版本，Streamlit Cloud 上用這份）。
+"""
 from __future__ import annotations
 
 import json
@@ -12,7 +17,28 @@ import streamlit as st
 from viz import DOWN_COLOR, NEUTRAL_COLOR, SERIES, UP_COLOR, legend_top
 from views.common import current_market_state
 
-BT_DIR = Path(__file__).resolve().parents[1] / "mcp_output" / "backtest_103"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _result_dir(local: Path, bundled: Path, multi_run: bool) -> Path:
+    """本機有回測結果就用本機的，否則用進版控的那份。"""
+    if local.exists():
+        if multi_run and any((d / "summary.json").exists() for d in local.iterdir() if d.is_dir()):
+            return local
+        if not multi_run and (local / "summary.json").exists():
+            return local
+    return bundled
+
+
+def _csv_file(d: Path, name: str) -> Path | None:
+    """name.csv，或 publish_backtests.py 壓縮過的 name.csv.gz。"""
+    for f in (d / f"{name}.csv", d / f"{name}.csv.gz"):
+        if f.exists():
+            return f
+    return None
+
+
+BT_DIR = _result_dir(ROOT / "mcp_output" / "backtest_103", ROOT / "backtest_results" / "backtest_103", True)
 STATE_COLOR = {"多頭": "rgba(224,79,78,0.10)", "空頭": "rgba(31,154,94,0.10)", "盤整": "rgba(0,0,0,0)"}
 
 
@@ -31,8 +57,8 @@ def load_run(path: str, mtime: float) -> dict:
     d = Path(path)
     out = {"summary": json.loads((d / "summary.json").read_text(encoding="utf-8"))}
     for name in ("trades", "market_index"):
-        f = d / f"{name}.csv"
-        if f.exists():
+        f = _csv_file(d, name)
+        if f:
             df = pd.read_csv(f, encoding="utf-8-sig")
             out[name] = df
     return out
@@ -149,7 +175,8 @@ def display_backtest_results():
     if not runs:
         st.info("找不到回測結果。回測在本機執行：\n\n"
                 "`.venv-mcp\\Scripts\\python backtest_103.py run --source yahoo`\n\n"
-                "結果寫在 `mcp_output/backtest_103/`（不進版控，所以 Streamlit Cloud 上不會有）。")
+                "結果寫在 `mcp_output/backtest_103/`；要在 Streamlit Cloud 上顯示，再執行 "
+                "`.venv-mcp\\Scripts\\python publish_backtests.py` 並 commit `backtest_results/`。")
         return
     c1, c2 = st.columns([1, 2])
     run = c1.selectbox("回測版本", runs, index=runs.index("yahoo") if "yahoo" in runs else 0, key="bt_run")
@@ -240,7 +267,7 @@ def display_backtest_results():
 # ──────────────────────────────────────────────────────────────────────────────
 # 月營收／四條件選股回測（backtest_revenue.py → mcp_output/backtest_revenue/）
 # ──────────────────────────────────────────────────────────────────────────────
-REV_DIR = Path(__file__).resolve().parents[1] / "mcp_output" / "backtest_revenue"
+REV_DIR = _result_dir(ROOT / "mcp_output" / "backtest_revenue", ROOT / "backtest_results" / "backtest_revenue", False)
 REV_BENCH = "基準（全市場等權）"
 
 
@@ -253,8 +280,8 @@ def load_revenue_run(path: str, mtime: float) -> dict:
     d = Path(path)
     out = {"summary": json.loads((d / "summary.json").read_text(encoding="utf-8"))}
     for name in ("monthly", "picks"):
-        f = d / f"{name}.csv"
-        if f.exists():
+        f = _csv_file(d, name)
+        if f:
             out[name] = pd.read_csv(f, encoding="utf-8-sig", dtype={"代碼": str})
     return out
 
@@ -300,7 +327,8 @@ def display_revenue_backtest():
         st.info("找不到回測結果。回測在本機執行：\n\n"
                 "`.venv-mcp\\Scripts\\python backtest_revenue.py fetch`（抓歷史月營收與現金流量表，需網路）\n\n"
                 "`.venv-mcp\\Scripts\\python backtest_revenue.py run`\n\n"
-                "結果寫在 `mcp_output/backtest_revenue/`（不進版控，所以 Streamlit Cloud 上不會有）。")
+                "結果寫在 `mcp_output/backtest_revenue/`；要在 Streamlit Cloud 上顯示，再執行 "
+                "`.venv-mcp\\Scripts\\python publish_backtests.py` 並 commit `backtest_results/`。")
         return
     s, M = data["summary"], data.get("monthly")
     if "月調倉" not in s or M is None:
