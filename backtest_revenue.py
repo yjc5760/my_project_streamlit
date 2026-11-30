@@ -108,8 +108,12 @@ def fetch_mops_history(start_year: int = 2015, refresh_recent: int = 2) -> list[
         if f.exists() and ym not in recent:
             got.append(ym)
             continue
-        df = rs.fetch_mops_month.__wrapped__(ym // 100, ym % 100) if hasattr(rs.fetch_mops_month, "__wrapped__") \
-            else rs.fetch_mops_month(ym // 100, ym % 100)
+        try:
+            df = rs.fetch_mops_month.__wrapped__(ym // 100, ym % 100) if hasattr(rs.fetch_mops_month, "__wrapped__") \
+                else rs.fetch_mops_month(ym // 100, ym % 100)
+        except rs.ScreenerError as e:                     # 單月失敗不中斷，下次 fetch 會續抓
+            print(f"  {ym // 100}/{ym % 100:02d}：{e}", flush=True)
+            continue
         if df.empty:
             print(f"  {ym // 100}/{ym % 100:02d}：沒有資料（可能尚未公告）", flush=True)
             continue

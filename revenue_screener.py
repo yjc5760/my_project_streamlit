@@ -122,13 +122,18 @@ def _fetch_mops_file(path: str, problems: list, attempts: int = 3) -> pd.DataFra
             try:
                 r = requests.get(host + path, headers={"User-Agent": UA}, timeout=30)
                 if r.status_code == 404:
+                    problems.append(f"{host}{path}: 404")
                     return pd.DataFrame()
                 r.raise_for_status()
                 text = _decode(r.content)
                 if "營業收入統計表" not in text:
                     problems.append(f"{host}{path}: 回應不是營收彙總表（可能被限流，{len(r.content)} bytes）")
                     continue
-                return parse_mops_t21sc03(text)
+                df = parse_mops_t21sc03(text)
+                if df.empty:
+                    problems.append(f"{host}{path}: 有標題但 0 筆（{len(r.content)} bytes"
+                                    f"{'，查無資料' if '查無資料' in text else ''}）")
+                return df
             except requests.RequestException as e:
                 problems.append(f"{host}{path}: {e}")
     return None
@@ -150,33 +155,56 @@ def _mops_ttl(args, result) -> int:
     return 3600 if age <= 2 else 7 * 86400
 
 
+def should_be_published(year: int, month: int, today: date | None = None) -> bool:
+    """公司須在次月 10 日前公告；次月 13 日起彙總表一定要有資料（留兩天給 MOPS 出表）。"""
+    today = today or date.today()
+    ny, nm = (year + 1, 1) if month == 12 else (year, month + 1)
+    return today >= date(ny, nm, 13)
+
+
+def _fetch_market(roc: int, month: int, mk: str, problems: list, failed: list) -> list[pd.DataFrame]:
+    """抓一個市場（上市或上櫃）：國內 _0 ＋ KY _1；兩者都沒有時改抓無後綴的舊檔名。"""
+    frames = []
+    for suffix in ("_0", "_1", ""):
+        if suffix == "" and frames:
+            break
+        path = f"/nas/t21/{mk}/t21sc03_{roc}_{month}{suffix}.html"
+        got = _fetch_mops_file(path, problems)
+        time.sleep(0.2)
+        if got is None:
+            failed.append(path)
+        elif not got.empty:
+            frames.append(got)
+    return frames
+
+
 @memoize_ttl(_mops_ttl, maxsize=256)
 def fetch_mops_month(year: int, month: int) -> pd.DataFrame:
     """
-    抓某年月的上市＋上櫃營收彙總（國內 _0 ＋ KY _1；較早年份沒有分檔時改抓無後綴檔名）。
-    尚未公告或不存在時回傳空表。
+    抓某年月的上市＋上櫃營收彙總。尚未公告時回傳空表。
+    抓取失敗、或「應該已公告」的月份卻有市場抓到空表（MOPS 偶發回空頁）時，
+    重試一次仍不行就拋 ScreenerError——例外不寫入快取，下次按鈕會重抓，
+    不會再把抓不到誤判成「缺少某月彙總表」。
     """
     roc = year - 1911
-    frames, problems, failed, n_files = [], [], [], 0
+    must_have = should_be_published(year, month)
+    frames, problems = [], []
     for mk, label in MARKETS.items():
-        got_any = False
-        for suffix in ("_0", "_1", ""):
-            if suffix == "" and got_any:
+        for attempt in range(2):
+            failed: list = []
+            got = _fetch_market(roc, month, mk, problems, failed)
+            if not failed and (got or not must_have):
                 break
-            n_files += 1
-            path = f"/nas/t21/{mk}/t21sc03_{roc}_{month}{suffix}.html"
-            got = _fetch_mops_file(path, problems)
-            time.sleep(0.2)
-            if got is None:
-                failed.append(path)
-            elif not got.empty:
-                got["market"] = label
-                frames.append(got)
-                got_any = True
-    if failed:
-        # 任一檔抓失敗就整月失敗（不回傳缺漏的資料，也不寫入快取），下次按鈕會重抓
-        raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} 營收彙總表抓取失敗"
-                            f"（{len(failed)} 個檔案），請稍後重試：{problems[-1] if problems else failed[0]}")
+            time.sleep(2.0)
+        if failed:
+            raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} {label}營收彙總表抓取失敗，請稍後重試："
+                                f"{problems[-1] if problems else failed[0]}")
+        if must_have and not got:
+            raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} {label}營收彙總表回傳空白（應已公告，"
+                                f"多半是暫時性問題），請稍後重試：{problems[-1] if problems else ''}")
+        for g in got:
+            g["market"] = label
+        frames += got
     if not frames:
         return pd.DataFrame()
     df = pd.concat(frames, ignore_index=True).drop_duplicates("code")

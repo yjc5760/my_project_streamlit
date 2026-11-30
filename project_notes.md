@@ -249,3 +249,7 @@
 ### 踩坑
 - MOPS 若回傳限流或安全性提示頁（HTTP 200 但非營收彙總表），舊版會直接解析為空表並快取；需檢查頁面標題字串才能區分「尚未公告」與「異常回應」。
 
+### 補充（同日）：MOPS 應公告月份空表防呆
+- `revenue_screener.py` 新增 `should_be_published`（次月 13 日起應已公告）與 `_fetch_market`，若應公告月份任一市場回傳空白則重試一次，仍空即拋出 `ScreenerError`（避免誤判缺月並快取）。
+- `backtest_revenue.py` 的 `fetch_mops_history` 改為捕捉 `ScreenerError` 後印出並跳過該月，不中斷其餘月份抓取。
+
