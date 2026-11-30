@@ -253,3 +253,7 @@
 - `revenue_screener.py` 新增 `should_be_published`（次月 13 日起應已公告）與 `_fetch_market`，若應公告月份任一市場回傳空白則重試一次，仍空即拋出 `ScreenerError`（避免誤判缺月並快取）。
 - `backtest_revenue.py` 的 `fetch_mops_history` 改為捕捉 `ScreenerError` 後印出並跳過該月，不中斷其餘月份抓取。
 
+### 補充（同日）：移除無效 MOPS 主站備援並強化重試
+- 實測新版 `mops.twse.com.tw` 之 `/nas/` 與 `/nas/STR/` 一律回 404，ajax 查詢回安全性頁面；`revenue_screener.py` 與 `earnings_materials.py` 改為僅用 `mopsov.twse.com.tw`，避免備援 404 誤判為缺月或白打請求。
+- `revenue_screener.py` 調整重試為 4 次（2/4/6 秒退避）並新增 `_problem_text` 彙整錯誤訊息；`earnings_materials.py` 新增 `_blocked` 判斷安全性／限流頁與 PDF 下載 5xx／連線失敗重試；同步更新 `tests/test_earnings_materials.py`。
+

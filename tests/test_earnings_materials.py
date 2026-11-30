@@ -50,5 +50,4 @@ def test_group_decks():
 
 def test_pdf_urls_nas_fallback():
     urls = em._pdf_urls("303720260730M001.pdf", [])
-    assert urls == ["https://mopsov.twse.com.tw/nas/STR/303720260730M001.pdf",
-                    "https://mops.twse.com.tw/nas/STR/303720260730M001.pdf"]
+    assert urls == ["https://mopsov.twse.com.tw/nas/STR/303720260730M001.pdf"]

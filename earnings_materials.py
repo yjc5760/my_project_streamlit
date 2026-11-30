@@ -26,7 +26,10 @@ from bs4 import BeautifulSoup
 from market_calendar import now_tw
 from scrape_utils import DEFAULT_HEADERS, ScrapeError
 
-HOSTS = ["https://mopsov.twse.com.tw", "https://mops.twse.com.tw"]
+# 只用 mopsov：新版 mops.twse.com.tw 的 ajax 查詢回「因為安全性考量…無法呈現」，
+# /nas/STR/ 的 PDF 一律 404（2026-11 實測），當備援只是白打請求。
+HOSTS = ["https://mopsov.twse.com.tw"]
+ATTEMPTS = 2                                          # 連線失敗／非 200／安全性頁面時重試一次
 GAP = 1.2                                             # 請求間隔（秒）
 _ROC_DATE = re.compile(r"(\d{3})/(\d{1,2})/(\d{1,2})")
 _PDF = re.compile(r"[\w\-]+\.pdf", re.I)
@@ -103,13 +106,20 @@ def group_decks(rows: list[dict]) -> list[dict]:
     return sorted(out, key=lambda d: d["首次發表日"] or "", reverse=True)
 
 
+def _blocked(html: str) -> bool:
+    """MOPS 的安全性／限流頁面（不是正常的查詢結果）。"""
+    return "因為安全性考量" in html or "FOR SECURITY REASONS" in html.upper() or "查詢過於頻繁" in html
+
+
 def list_conferences(code: str, years: int = 2, debug_dir: Path | None = None) -> tuple[list[dict], list[str]]:
     """查近 years 年的法說會。回傳 (資料列, 嘗試紀錄)。"""
     roc = now_tw().year - 1911
     rows, log = [], []
     for y in range(roc, roc - years, -1):
         for label, method, path, params in _requests_for(code, y):
-            for host in HOSTS:
+            for attempt, host in enumerate(HOSTS * ATTEMPTS):
+                if attempt:
+                    time.sleep(GAP * 2)
                 try:
                     if method == "post":
                         r = requests.post(host + path, data=params, headers=DEFAULT_HEADERS, timeout=30)
@@ -129,7 +139,9 @@ def list_conferences(code: str, years: int = 2, debug_dir: Path | None = None) -
                 time.sleep(GAP)
                 if found:
                     rows.extend(found)
-                    break                                   # 這個查詢方式成功，不用試下一個 host
+                    break                                   # 這個查詢方式成功
+                if r.status_code == 200 and not _blocked(html):
+                    break                                   # 正常回應、只是這年／這個市場沒有法說會：不必重試
             if any(r_["日期"] and r_["日期"].startswith(str(y + 1911)) for r_ in rows):
                 break                                       # 這一年已經有資料，不用試其他查詢方式
     uniq = {}
@@ -152,10 +164,19 @@ def _pdf_urls(name: str, links: list[str]) -> list[str]:
 def download_pdf(name: str, links: list[str], dest: Path) -> tuple[Path | None, list[str]]:
     log = []
     for url in _pdf_urls(name, links):
-        try:
-            r = requests.get(url, headers=DEFAULT_HEADERS, timeout=60)
-        except requests.RequestException as e:
-            log.append(f"{url}: 連線失敗 {e}")
+        for attempt in range(ATTEMPTS):                    # 連線失敗或 5xx 時重試；404 不重試
+            if attempt:
+                time.sleep(GAP * 2)
+            try:
+                r = requests.get(url, headers=DEFAULT_HEADERS, timeout=60)
+            except requests.RequestException as e:
+                log.append(f"{url}: 連線失敗 {e}")
+                r = None
+                continue
+            if r.status_code < 500:
+                break
+            log.append(f"{url}: HTTP {r.status_code}")
+        if r is None:
             continue
         if r.status_code == 200 and r.content[:4] == b"%PDF":
             dest.parent.mkdir(exist_ok=True)

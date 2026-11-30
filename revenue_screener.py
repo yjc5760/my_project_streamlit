@@ -41,7 +41,9 @@ from local_screener import (UA, ScreenerError, _COMMON_STOCK, _to_date,
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-MOPS_HOSTS = ["https://mopsov.twse.com.tw", "https://mops.twse.com.tw"]
+# 只用 mopsov：新版 mops.twse.com.tw 的 /nas/ 對所有檔案都回 404（2026-11 實測），
+# 拿它當備援會把 mopsov 的暫時性失敗變成「檔案不存在」，誤報缺月。
+MOPS_HOSTS = ["https://mopsov.twse.com.tw"]
 MARKETS = {"sii": "上市", "otc": "上櫃"}
 
 
@@ -108,7 +110,7 @@ def _decode(content: bytes) -> str:
     return content.decode("utf-8", errors="replace")
 
 
-def _fetch_mops_file(path: str, problems: list, attempts: int = 3) -> pd.DataFrame | None:
+def _fetch_mops_file(path: str, problems: list, attempts: int = 4) -> pd.DataFrame | None:
     """
     None = 抓取失敗（連線錯誤，或回應不是彙總表，例如限流／安全性頁面）；
     空表 = 檔案不存在（404）或官方頁面明確「查無資料」（尚未公告）。
@@ -117,7 +119,7 @@ def _fetch_mops_file(path: str, problems: list, attempts: int = 3) -> pd.DataFra
     """
     for attempt in range(attempts):
         if attempt:
-            time.sleep(1.5 * attempt)
+            time.sleep(2.0 * attempt)                      # 2、4、6 秒
         for host in MOPS_HOSTS:
             try:
                 r = requests.get(host + path, headers={"User-Agent": UA}, timeout=30)
@@ -153,6 +155,14 @@ def _mops_ttl(args, result) -> int:
     today = date.today()
     age = (today.year * 12 + today.month) - (year * 12 + month)
     return 3600 if age <= 2 else 7 * 86400
+
+
+def _problem_text(problems: list) -> str:
+    if not problems:
+        return ""
+    if len(problems) == 1:
+        return problems[0]
+    return f"{problems[0]}；…（共 {len(problems)} 次）…；{problems[-1]}"
 
 
 def should_be_published(year: int, month: int, today: date | None = None) -> bool:
@@ -198,10 +208,10 @@ def fetch_mops_month(year: int, month: int) -> pd.DataFrame:
             time.sleep(2.0)
         if failed:
             raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} {label}營收彙總表抓取失敗，請稍後重試："
-                                f"{problems[-1] if problems else failed[0]}")
+                                f"{_problem_text(problems) or failed[0]}")
         if must_have and not got:
             raise ScreenerError(f"公開資訊觀測站 {year}/{month:02d} {label}營收彙總表回傳空白（應已公告，"
-                                f"多半是暫時性問題），請稍後重試：{problems[-1] if problems else ''}")
+                                f"多半是暫時性問題），請稍後重試：{_problem_text(problems)}")
         for g in got:
             g["market"] = label
         frames += got
