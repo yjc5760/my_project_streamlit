@@ -273,9 +273,9 @@ def _check_date(js: dict, d: date, label: str) -> None:
         raise ScreenerError(f"{label} 回傳的是 {got} 的資料，不是要求的 {d}（端點可能忽略日期參數）")
 
 
-def fetch_twse_day(d: date) -> pd.DataFrame:
+def fetch_twse_day(d: date, retries: int = 3) -> pd.DataFrame:
     js = _get_json("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
-                   {"date": d.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"})
+                   {"date": d.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"}, retries=retries)
     df = parse_twse_mi_index(js)
     if not df.empty:
         _check_date(js, d, "TWSE")

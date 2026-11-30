@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable
 
+import numpy as np
 import pandas as pd
 
 from concentration_1day import filter_stock_data
@@ -304,3 +305,44 @@ def run_screen_quality(rev_matches: pd.DataFrame, params: dict, price_fn) -> dic
     """
     res = screen_quality(rev_matches, price_fn, fetch_major_holders, fetch_ocf_ytd, QualityParams(**params))
     return {'matches': res.matches, 'detail': res.detail, 'funnel': res.funnel, 'errors': res.errors}
+
+
+QUOTE_NOTE_PREFIX = "最新股價取不到"
+
+
+def fill_quotes_from_prices(df: pd.DataFrame, price_fn) -> tuple[pd.DataFrame, str | None]:
+    """
+    收盤價／成交張數空白的列（證交所、櫃買連不上時整欄都空），改用個股日線的最後一個交易日補上。
+    price_fn(code) 回傳日線（DatetimeIndex，欄位 close／volume，volume 單位：股）；
+    畫面上傳入已快取的 FinMind 日線（技術分析剛抓過，不會多打 API）。
+    回傳 (補好的表, 說明文字或 None)。
+    """
+    df = df.copy()
+    for col in ("收盤價", "成交張數"):
+        if col not in df.columns:
+            df[col] = np.nan
+    need = df["收盤價"].isna() | df["成交張數"].isna()
+    if not need.any():
+        return df, None
+    dates, n_filled = [], 0
+    for i in df.index[need]:
+        try:
+            p = price_fn(str(df.at[i, "代碼"]).strip())
+        except Exception:                                  # 單檔抓不到就留空，不影響其他檔
+            continue
+        if p is None or len(p) == 0:
+            continue
+        last = p.iloc[-1]
+        if pd.isna(df.at[i, "收盤價"]):
+            df.at[i, "收盤價"] = round(float(last["close"]), 2)
+        if pd.isna(df.at[i, "成交張數"]):
+            df.at[i, "成交張數"] = round(float(last["volume"]) / 1000)
+        dates.append(pd.Timestamp(p.index[-1]).date())
+        n_filled += 1
+    if not n_filled:
+        return df, None
+    d = max(dates)
+    note = (f"收盤價／成交張數改用 FinMind 日線（{d:%Y-%m-%d}）補上 {n_filled} 檔"
+            + (f"，另有 {int(need.sum()) - n_filled} 檔取不到" if n_filled < need.sum() else "")
+            + (f"；其中有些檔最後交易日早於 {d:%m/%d}（暫停交易等）" if len(set(dates)) > 1 else ""))
+    return df, note

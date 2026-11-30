@@ -7,7 +7,7 @@ import pytest
 import revenue_screener as rs
 
 
-def _snap_df(ym, codes=("2330", "2317")):
+def _snap_df(ym, codes=("2330", "0050")):
     return pd.DataFrame({"code": list(codes), "name": ["甲", "乙"][:len(codes)], "revenue": [1e9] * len(codes),
                          "rev_prev_month": [9e8] * len(codes), "rev_last_year": [8e8] * len(codes),
                          "mom": [11.1] * len(codes), "yoy": [25.0] * len(codes), "market": ["上市"] * len(codes),
@@ -22,7 +22,8 @@ def test_snapshot_used_before_live(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(rs, "fetch_mops_month_live", lambda y, m: calls.append((y, m)) or pd.DataFrame())
     got = rs.fetch_mops_month(2026, 10)
-    assert list(got["code"]) == ["2330", "2317"] and got["code"].dtype == object and calls == []
+    assert list(got["code"]) == ["2330", "0050"] and calls == []
+    assert pd.api.types.is_string_dtype(got["code"])          # pandas 2 是 object、pandas 3 是 str；開頭的 0 要保留
     assert rs.fetch_mops_month(2026, 11).empty and calls == [(2026, 11)]       # 快照沒有 → 即時抓
     monkeypatch.setenv("MOPS_SNAPSHOT", "0")
     assert rs.snapshot_month(2026, 10) is None

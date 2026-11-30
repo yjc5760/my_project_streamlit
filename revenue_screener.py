@@ -427,9 +427,13 @@ def same_month_ceiling(cands: pd.DataFrame, year: int, last_month: int, p: Reven
 # 附加：最新收盤價與成交張數（給視覺化的量能過濾用，失敗不影響選股）
 # ---------------------------------------------------------------------------
 def latest_quotes(as_of: date, max_back: int = 10) -> pd.DataFrame:
+    """
+    全市場最新收盤價／成交張數（只是附加資訊）。證交所只試一次：Streamlit Cloud 常連不上，
+    畫面會改用技術分析抓過的 FinMind 日線補（services.fill_quotes_from_prices），不值得多等。
+    """
     d = as_of
     for _ in range(max_back):
-        tw = fetch_twse_day(d)
+        tw = fetch_twse_day(d, retries=1)
         if not tw.empty:
             frames = [tw]
             try:

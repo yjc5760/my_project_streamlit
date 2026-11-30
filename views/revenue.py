@@ -13,7 +13,7 @@ from scrape_utils import lkg_key
 from viz import DOWN_COLOR, REVENUE_SCALE, UP_COLOR, heat_table, i_small_multiples
 import services
 from services import REV_MIN_VOL_LOTS, REV_TOP_N, rank_revenue
-from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_screen_revenue, _drop_no_data,
+from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_price_history, _cached_screen_revenue, _drop_no_data,
                           _show_stale, _with_lkg, add_kdi_columns, cached_previous_ranked, render_chart_picker,
                           vol20_asof)
 
@@ -260,8 +260,10 @@ def display_monthly_revenue_results():
     months_txt = "、".join(f"{y}/{m:02d}（{n}家）" for y, m, n in res['months_loaded'] if n)
     st.caption(f"營收資料：{months_txt}　全市場 {res['universe_size']} 家 → "
                f"每月年增率皆 > {params.get('yoy_min', 0)}% 共 {res['n_candidates']} 家")
+    quote_notes = [n for n in res.get('notes', []) if n.startswith(services.QUOTE_NOTE_PREFIX)]
     for note in res.get('notes', []):
-        st.info(f"ℹ️ {note}")
+        if note not in quote_notes:                    # 股價的說明等補完收盤價再決定要不要顯示
+            st.info(f"ℹ️ {note}")
     if res['errors']:
         with st.expander(f"⚠️ {len(res['errors'])} 檔抓不到歷年月營收，未納入歷年同期比較"):
             st.write(res['errors'])
@@ -277,6 +279,12 @@ def display_monthly_revenue_results():
         progress_bar.empty()
         scraped_df = _drop_no_data(scraped_df, revenue_cache)
         scraped_df = add_kdi_columns(scraped_df, revenue_cache)
+        scraped_df, fill_note = services.fill_quotes_from_prices(scraped_df, _cached_price_history)
+        if fill_note:
+            st.caption(f"ℹ️ {fill_note}（證交所／櫃買行情暫時連不上）")
+        elif quote_notes and scraped_df["收盤價"].isna().any():
+            for note in quote_notes:
+                st.info(f"ℹ️ {note}")
 
         st.info(f"""
 **篩選條件（本機計算）：今年每個月都創同期新高**（當月 = {'各公司最新公告月份' if params.get('per_company_month') else '全市場最新公告月份'}）
