@@ -191,6 +191,7 @@ def test_backtest_page(app, tmp_path, monkeypatch):
 def test_revenue_page_defaults_to_backtested_view(app, monkeypatch):
     import views.backtest as vb
     monkeypatch.setattr(vb, "REV_DIR", Path("/nonexistent"))
+    monkeypatch.setattr(vb, "MOM_DIR", Path("/nonexistent"))
     n = 30
     matches = pd.DataFrame({"代碼": [str(1100 + i) for i in range(n)], "名稱": [f"股{i}" for i in range(n)],
                             "市場": "上市", "營收月份": "2026/10", "檢查月份": "1～10月", "單月營收(億)": 1.0,
@@ -220,6 +221,22 @@ def test_revenue_page_defaults_to_backtested_view(app, monkeypatch):
     assert act("賣出") == {"9998"}
     assert act("續抱") == {"1100", "1102", "1104", "1106", "1108"}
     assert len(act("買進")) == 10 and list(tbl["動作"])[:10] == ["買進"] * 10
+    assert "動能分數" in view.columns and set(view["鈍化"].dropna()) <= {"✓", ""}
+    # 動能分數版：前 N 中依分數取 M 檔，換股清單也用同一套
+    at.radio(key="rev_pick").set_value("依動能分數再取 M 檔（新）").run()
+    assert not at.exception
+    mom = at.dataframe[0].value
+    assert len(mom) == 8 and list(mom["動能排名"]) == list(range(1, 9))
+    assert list(mom["動能分數"]) == sorted(mom["動能分數"], reverse=True)
+    at.number_input(key="rev_mom_n").set_value(3).run()
+    assert not at.exception and len(at.dataframe[0].value) == 3
+    at.button(key="rev_rebal_btn").click().run()
+    assert not at.exception and not at.error, [e.value for e in at.error]
+    tbl = at.dataframe[1].value
+    assert sorted(tbl["本月排名"].dropna().astype(int)) == [1, 2, 3]            # 本月 3 檔，排名＝動能排名
+    assert "9998" not in set(tbl["代碼"]) or tbl.loc[tbl["代碼"] == "9998", "上月排名"].notna().all()
+    assert tbl["上月排名"].dropna().max() <= 3                                 # 上月也依動能分數只取 3 檔
+    at.radio(key="rev_pick").set_value("前 N 檔全買（回測驗證版）").run()
     at.number_input(key="rev_minvol").set_value(0).run()
     assert not at.exception and len(at.dataframe[0].value) == 20                # 不限量 → 前 20
     at.radio(key="rev_mode").set_value("全部符合條件").run()
@@ -233,6 +250,7 @@ def test_revenue_backtest_page(app, tmp_path, monkeypatch):
     env = env_fixture.__wrapped__(tmp_path, monkeypatch)
     br.run(201801, 201812)
     monkeypatch.setattr(vb, "REV_DIR", env / "out")
+    monkeypatch.setattr(vb, "MOM_DIR", tmp_path / "no_mom")                     # 先不顯示動能分數版
     at = _click(app.run(), "回測結果：月營收選股")
     assert not at.exception
     assert _n_charts(at) == 2                                                  # 淨值曲線、逐年
@@ -241,6 +259,23 @@ def test_revenue_backtest_page(app, tmp_path, monkeypatch):
     at.multiselect(key="rbt_levels").set_value(["月營收選股"]).run()
     assert not at.exception
     assert "月營收前20＋均量≥500張" in vb.revenue_backtest_hint(env / "out")
+    # 動能分數版區塊
+    mom = tmp_path / "mom"
+    mom.mkdir()
+    import json
+    row = {"年化報酬(%)": 50.0, "基準年化(%)": 16.0, "年化超額(百分點)": 34.0, "月超額t值": 3.5, "正超額年數": "7/8",
+           "最大回撤(%)(月資料)": -28.0, "平均月換手(%)": 57.0}
+    (mom / "summary.json").write_text(json.dumps({"期間": ["2019-04-11", "2026-10-12"], "換股次數": 88, "選股": "x",
+        "說明": "y", "結果": {"現行：前20": {**row, "平均月換手(%)": 29.0}, "前20 依分數取8": row}}, ensure_ascii=False),
+        encoding="utf-8")
+    pd.DataFrame({"換股日": ["2019-04-11", "2019-05-13"], "基準": [0.01, 0.02], "現行：前20": [0.02, 0.01],
+                  "前20 依分數取8": [0.03, -0.01]}).to_csv(mom / "curves.csv", index=False)
+    pd.DataFrame({"y": [2019], "現行：前20": [4.2], "前20 依分數取8": [3.4]}).to_csv(mom / "yearly.csv", index=False)
+    monkeypatch.setattr(vb, "MOM_DIR", mom)
+    at.run()
+    assert not at.exception and any(sh.value.startswith("動能分數版") for sh in at.subheader)
+    assert _n_charts(at) == 3
+    assert "前20 依分數取8 年化 50.0%" in vb.momentum_backtest_hint(mom)
     monkeypatch.setattr(vb, "REV_DIR", tmp_path / "none")
     at.run()
     assert not at.exception and any("找不到回測結果" in i.value for i in at.info)

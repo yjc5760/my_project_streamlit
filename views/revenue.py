@@ -12,6 +12,7 @@ from revenue_screener import RevenueParams
 from scrape_utils import lkg_key
 from viz import DOWN_COLOR, REVENUE_SCALE, UP_COLOR, heat_table, i_small_multiples
 import services
+from momentum_score import FLAG_HELP, FLAGS, MOM_TOP_N, add_momentum, pick_by_momentum
 from services import REV_MIN_VOL_LOTS, REV_TOP_N, rank_revenue
 from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_price_history, _cached_screen_revenue, _drop_no_data,
                           _show_stale, _with_lkg, add_kdi_columns, cached_previous_ranked, render_chart_picker,
@@ -19,6 +20,22 @@ from views.common import (KDI_COLUMN_CONFIG, _batch_kd_analyze, _cached_price_hi
 
 MODE_RANKED = "回測驗證版"
 MODE_ALL = "全部符合條件"
+PICK_ALL = "前 N 檔全買（回測驗證版）"
+PICK_MOM = "依動能分數再取 M 檔（新）"
+MOM_COLUMN_CONFIG = {
+    "動能分數": st.column_config.NumberColumn(
+        "動能分數", format="%d", help="0～4 分，下面四項各 1 分；只用換股基準日以前的日線"),
+    **{k: st.column_config.TextColumn(k, help=v) for k, v in FLAG_HELP.items()},
+    "動能排名": st.column_config.NumberColumn("動能排名", format="%d", help="依動能分數由高到低；同分依最弱月超越前高"),
+}
+
+
+def _momentum_columns_after_kdi(df: pd.DataFrame) -> pd.DataFrame:
+    """動能分數與四個條件欄排在 I值 後面。"""
+    mom = [c for c in ["動能分數", *FLAGS] if c in df.columns]
+    rest = [c for c in df.columns if c not in mom]
+    at = rest.index("I值") + 1 if "I值" in rest else len(rest)
+    return df[rest[:at] + mom + rest[at:]]
 
 
 def display_monthly_revenue_visualization(df: pd.DataFrame):
@@ -195,14 +212,18 @@ def display_monthly_revenue_visualization(df: pd.DataFrame):
                     st.plotly_chart(fig_q, width="stretch")
 
 
-def _ranked_view(df: pd.DataFrame, vol20: dict, vol_before: pd.Timestamp) -> tuple[pd.DataFrame, str, int, float]:
-    """顯示模式：回測驗證版（預設；最弱月超越前高前 N 檔、20 日均量門檻）或全部符合條件。"""
+def _ranked_view(df: pd.DataFrame, vol20: dict, vol_before: pd.Timestamp
+                 ) -> tuple[pd.DataFrame, str, int, float, int | None]:
+    """
+    顯示模式：回測驗證版（預設；最弱月超越前高前 N 檔、20 日均量門檻）或全部符合條件。
+    回測驗證版另外算「動能分數」，可選擇再依分數取 M 檔（回傳的最後一項；None＝前 N 全買）。
+    """
     c1, c2, c3 = st.columns([2, 1, 1])
     mode = c1.radio("顯示", [MODE_RANKED, MODE_ALL], horizontal=True, key="rev_mode",
                     help="回測驗證版＝依「最弱月超越前高」排序，跳過 20 日均量不足的，取前 N 檔（回測 2019～2026 用的設定）")
     if mode == MODE_ALL:
         st.caption(f"全部 {len(df)} 檔符合條件（依最弱月超越前高排序）。")
-        return df.sort_values("最弱月超越前高(%)", ascending=False, kind="stable"), mode, REV_TOP_N, REV_MIN_VOL_LOTS
+        return df.sort_values("最弱月超越前高(%)", ascending=False, kind="stable"), mode, REV_TOP_N, REV_MIN_VOL_LOTS, None
     top_n = int(c2.number_input("前 N 檔", 5, 100, REV_TOP_N, step=5, key="rev_topn"))
     min_vol = float(c3.number_input("20日均量下限（張）", 0, 50000, int(REV_MIN_VOL_LOTS), step=100,
                                     key="rev_minvol"))
@@ -211,18 +232,30 @@ def _ranked_view(df: pd.DataFrame, vol20: dict, vol_before: pd.Timestamp) -> tup
     st.caption(f"{MODE_RANKED}：{len(df)} 檔符合條件中，依「最弱月超越前高」排序、跳過 20 日均量 < {min_vol:,.0f} 張的，"
                f"取前 {top_n} 檔（入選 {len(view)} 檔）。20 日均量＝{vol_before:%Y/%m/%d} 以前 20 個交易日。"
                + ("（已改成和回測不同的設定）" if custom else ""))
-    from views.backtest import revenue_backtest_hint
-    hint = revenue_backtest_hint()
+    view = _momentum_columns_after_kdi(add_momentum(view, _cached_price_history, vol_before))
+    c4, c5 = st.columns([3, 1])
+    pick = c4.radio("選股方式", [PICK_ALL, PICK_MOM], horizontal=True, key="rev_pick",
+                    help="動能分數＝鈍化、週K向上、多頭排列、突破價值區，各 1 分。"
+                         f"回測 2019～2026：前 20 依分數取 {MOM_TOP_N} 檔，年化報酬與最大回撤都優於前 20 全買，"
+                         "但換手率約加倍；建議先和現行版本並列觀察。")
+    mom_n = None
+    if pick == PICK_MOM:
+        mom_n = int(c5.number_input("取幾檔（M）", 1, max(1, top_n), min(MOM_TOP_N, top_n), key="rev_mom_n"))
+        view = pick_by_momentum(view, mom_n)
+        st.caption(f"依動能分數由高到低取 {mom_n} 檔（同分依最弱月超越前高）；分數用 {vol_before:%Y/%m/%d} 以前的日線。")
+    from views.backtest import momentum_backtest_hint, revenue_backtest_hint
+    hint = momentum_backtest_hint() if mom_n else revenue_backtest_hint()
     if hint:
         st.caption("📊 " + hint)
-    return view, mode, top_n, min_vol
+    return view, mode, top_n, min_vol, mom_n
 
 
 @st.fragment
-def _render_rebalance(params: dict, cur_ym: int, view: pd.DataFrame, top_n: int, min_vol: float):
-    """換股清單：本月名單 vs 上月名單（同一套規則，均量用各自換股日以前的 20 日）。"""
+def _render_rebalance(params: dict, cur_ym: int, view: pd.DataFrame, top_n: int, min_vol: float,
+                      mom_n: int | None = None):
+    """換股清單：本月名單 vs 上月名單（同一套規則，均量、動能分數用各自換股日以前的日線）。"""
     st.subheader("📋 換股清單（與上月比較）")
-    key = f"rev_rebal_{cur_ym}_{top_n}_{min_vol:g}"
+    key = f"rev_rebal_{cur_ym}_{top_n}_{min_vol:g}_{mom_n}"
     if not st.session_state.get(key):
         st.caption("和上一個月的回測驗證版名單比較，列出要買進、續抱、賣出的股票"
                    "（需要再讀一次上月的月營收與日線，約 10～30 秒）。")
@@ -232,9 +265,13 @@ def _render_rebalance(params: dict, cur_ym: int, view: pd.DataFrame, top_n: int,
     try:
         with st.spinner("正在計算上月名單..."):
             prev_ym, prev = cached_previous_ranked(params, cur_ym, top_n, min_vol)
+            if mom_n:
+                prev = pick_by_momentum(add_momentum(prev, _cached_price_history, services.revenue_cutoff(prev_ym)), mom_n)
     except Exception as e:                      # noqa: BLE001  ScreenerError／FinMind
         st.error(f"無法取得上月名單：{e}")
         return
+    if mom_n:                                   # 換股清單的排名改用動能排名
+        view, prev = (d.assign(排名=d["動能排名"]) for d in (view, prev))
     tbl = services.rebalance_list(view, prev)
     n = tbl["動作"].value_counts()
     st.caption(f"本月（{cur_ym // 100}/{cur_ym % 100:02d} 營收）{len(view)} 檔 vs 上月（{prev_ym // 100}/{prev_ym % 100:02d} 營收）"
@@ -312,10 +349,10 @@ def display_monthly_revenue_results():
             st.warning(f"⏳ {cur_ym // 100}/{cur_ym % 100:02d} 月營收要到 {cutoff:%m/%d} 才確定全部公告（法定 10 日前），"
                        "目前名單只含已公告的公司；回測是在 11 日起第一個交易日換股。")
 
-        view, mode, top_n, min_vol = _ranked_view(scraped_df, vol20, before)
-        st.dataframe(view, column_config=KDI_COLUMN_CONFIG, hide_index=True)
+        view, mode, top_n, min_vol, mom_n = _ranked_view(scraped_df, vol20, before)
+        st.dataframe(view, column_config={**KDI_COLUMN_CONFIG, **MOM_COLUMN_CONFIG}, hide_index=True)
         if mode == MODE_RANKED:
-            _render_rebalance(params, cur_ym, view, top_n, min_vol)
+            _render_rebalance(params, cur_ym, view, top_n, min_vol, mom_n)
 
         # ── 整合遠端視覺化服務：直接在本地產生統計卡片與圖表 ──
         display_monthly_revenue_visualization(view)

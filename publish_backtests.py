@@ -10,6 +10,7 @@
 mcp_output/（不進版控）→ backtest_results/（進版控），只複製頁面要讀的檔案，CSV 壓成 .csv.gz：
   - backtest_103/<版本>/：summary.json、trades.csv、market_index.csv
   - backtest_revenue/   ：summary.json、monthly.csv、picks.csv
+  - backtest_momentum_score/：summary.json、summary.csv、yearly.csv、curves.csv（先跑 backtest_momentum_score.py）
 每次執行會先清掉 backtest_results/ 裡對應的舊檔，再整份重寫。
 
 月營收快照：2016 年起（側邊欄最多比較過去 10 年）到最新「應已公告」的月份。
@@ -36,6 +37,7 @@ DST = ROOT / "backtest_results"
 JOBS = {  # 子資料夾: (是否有多個版本, 要複製的 CSV)
     "backtest_103": (True, ("trades", "market_index")),
     "backtest_revenue": (False, ("monthly", "picks")),
+    "backtest_momentum_score": (False, ("summary", "yearly", "curves")),
 }
 
 

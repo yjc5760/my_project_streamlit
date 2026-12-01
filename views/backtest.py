@@ -310,6 +310,91 @@ def revenue_backtest_hint(base: Path | None = None) -> str | None:
             "詳見側邊欄「回測結果：月營收選股」")
 
 
+# 動能分數版（backtest_momentum_score.py → mcp_output/backtest_momentum_score/）
+MOM_DIR = _result_dir(ROOT / "mcp_output" / "backtest_momentum_score",
+                      ROOT / "backtest_results" / "backtest_momentum_score", False)
+MOM_CURRENT = "現行：前20"
+
+
+@st.cache_data(show_spinner=False)
+def load_momentum_run(path: str, mtime: float) -> dict:
+    d = Path(path)
+    out = {"summary": json.loads((d / "summary.json").read_text(encoding="utf-8"))}
+    for name in ("yearly", "curves"):
+        f = _csv_file(d, name)
+        if f:
+            out[name] = pd.read_csv(f, encoding="utf-8-sig")
+    return out
+
+
+def _momentum_data(base: Path | None = None) -> dict | None:
+    d = base or MOM_DIR
+    f = d / "summary.json"
+    if not f.exists():
+        return None
+    return load_momentum_run(str(d), f.stat().st_mtime)
+
+
+def _momentum_main(res: dict) -> str | None:
+    from momentum_score import MOM_TOP_N
+    return next((k for k in res if k.startswith("前20") and k.endswith(f"取{MOM_TOP_N}")), None)
+
+
+def momentum_backtest_hint(base: Path | None = None) -> str | None:
+    """給月營收選股頁：動能分數版的歷史表現一句話（沒有回測結果回傳 None）。"""
+    data = _momentum_data(base)
+    if not data:
+        return None
+    s = data["summary"]
+    res = s.get("結果", {})
+    main = _momentum_main(res)
+    if not main or MOM_CURRENT not in res:
+        return None
+    a, b = res[main], res[MOM_CURRENT]
+    return (f"回測（{s['期間'][0]}～{s['期間'][1]}，每月換股）：{main} 年化 {a['年化報酬(%)']}%、最大回撤 "
+            f"{a['最大回撤(%)(月資料)']}%；前 20 全買 年化 {b['年化報酬(%)']}%、最大回撤 {b['最大回撤(%)(月資料)']}%；"
+            f"全市場等權 {a['基準年化(%)']}%。換手率約 {a['平均月換手(%)']}%／月（現行 {b['平均月換手(%)']}%）。"
+            "詳見側邊欄「回測結果：月營收選股」最下方")
+
+
+def _render_momentum_section():
+    data = _momentum_data()
+    if not data:
+        return
+    s = data["summary"]
+    res = s.get("結果", {})
+    st.subheader("動能分數版（前 20 依分數再挑）")
+    st.caption(f"期間 {s['期間'][0]} ～ {s['期間'][1]}，換股 {s.get('換股次數', '')} 次。選股：{s.get('選股', '')}。"
+               f"{s.get('說明', '')}。動能分數＝近 60 日日 KD 高檔鈍化、週 K 向上、I 值 2／3、收盤突破 125 日價值區上緣，各 1 分。")
+    cols = ["年化報酬(%)", "基準年化(%)", "年化超額(百分點)", "月超額t值", "正超額年數", "最大回撤(%)(月資料)",
+            "月報酬波動(%)", "平均部位數", "空手月數", "平均月換手(%)", "年成本(%)", "2022年報酬(%)",
+            "前半年化超額", "後半年化超額"]
+    st.dataframe(_tbl(res, [c for c in cols if any(c in v for v in res.values())]))
+    st.caption("「依分數取 N」固定持有 N 檔；「分數 ≥ k」檔數不固定、沒有入選就空手。前／後半＝把期間切成兩半各算年化超額，兩半都正才算穩。")
+    C = data.get("curves")
+    if C is not None and not C.empty:
+        names = [c for c in C.columns if c not in ("換股日", "基準")]
+        main = _momentum_main(res)
+        pick = st.multiselect("淨值曲線（動能分數版）", names,
+                              default=[n for n in (MOM_CURRENT, main) if n in names], key="rbt_mom_lines")
+        idx = pd.to_datetime(C["換股日"])
+        fig = go.Figure()
+        fig.add_scatter(x=idx, y=(1 + C["基準"]).cumprod(), name=REV_BENCH,
+                        line=dict(color="#898781", width=2, dash="dot"))
+        for i, n in enumerate(pick):
+            fig.add_scatter(x=idx, y=(1 + C[n]).cumprod(), name=n, line=dict(color=SERIES[i % len(SERIES)], width=2))
+        fig.update_yaxes(type="log", title_text="淨值（起點 1，對數）")
+        fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10), hovermode="x unified")
+        legend_top(fig)
+        st.plotly_chart(fig, width="stretch", key="rbt_mom_equity")
+    Y = data.get("yearly")
+    if Y is not None and not Y.empty:
+        Y = Y.set_index(Y.columns[0])
+        Y.index = Y.index.astype(str)
+        st.caption("逐年超額報酬（百分點，相對全市場等權）")
+        st.dataframe(Y.T)
+
+
 def _equity_frame(M: pd.DataFrame, levels: list[str]) -> pd.DataFrame:
     m = M.dropna(subset=["基準報酬(%)"])
     idx = pd.to_datetime(m["下次換股日"])
@@ -397,6 +482,8 @@ def display_revenue_backtest():
         st.subheader("依大盤狀態（換股日前一交易日）")
         idx = st.radio("大盤指數", list(s["大盤狀態"]), horizontal=True, key="rbt_idx")
         st.dataframe(pd.DataFrame(s["大盤狀態"][idx]).T)
+
+    _render_momentum_section()
 
     P = data.get("picks")
     if P is not None and not P.empty:

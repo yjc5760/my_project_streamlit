@@ -263,3 +263,25 @@
   - `revenue_screener.py` 新增快照讀取（`snapshot_month`、`MOPS_SNAPSHOT=0` 可停用）與 `fetch_mops_month_live` 分離；`find_latest_month` 當最新月份連不上 MOPS 時改退回快照最新月份並在 `notes` 註明。
   - `backtest_revenue.py` 改用 `fetch_mops_month_live` 確保歷史回測抓即時資料；更新 `README.md` 說明與每月 13 日後更新流程；新增 `tests/test_mops_snapshot.py`。
 
+
+## 2026-12-01 收工
+
+### 完成事項
+1. **月營收選股「動能分數（0～4 分）」模組 (`momentum_score.py`, `tests/test_momentum_score.py`)**：
+   - 實作選股頁與回測共用之 `momentum_features`（近 60 日出現日 KD 高檔鈍化、週 K 向上、I 值 2/3 多頭排列、收盤突破 125 日價值區上緣 VAH，各 1 分），一律只取換股基準日以前最近 `LOOKBACK=190` 根日線，確保雲端與回測一致。
+   - 新增 `tests/test_momentum_score.py` 單元測試。
+2. **動能分數回測與發布 (`backtest_momentum_score.py`, `publish_backtests.py`, `backtest_results/backtest_momentum_score/`)**：
+   - 新增 `backtest_momentum_score.py`，對月營收前 20／前 40＋均量候選池進行動能分數排序與門檻版月調倉回測，結果打包進 `backtest_results/backtest_momentum_score/`（`summary.json`、`summary.csv.gz`、`yearly.csv.gz`、`curves.csv.gz`）。
+3. **Streamlit 頁面整合 (`views/revenue.py`, `views/backtest.py`, `tests/test_views_smoke.py`, `README.md`)**：
+   - `views/revenue.py` 新增動能分數欄位與「依動能分數再取 M 檔（預設 8）」選股方式切換（含換股清單同步套用）。
+   - `views/backtest.py` 於月營收回測頁最下方新增「動能分數版」區塊。
+   - 更新 `tests/test_views_smoke.py` 與 `README.md`。
+
+### 下一步
+- Commit 並 Push 本次變更後，於 Streamlit Cloud 確認月營收選股頁動能分數與回測結果頁「動能分數版」顯示正常。
+- 確認是否要將實驗回測腳本（`backtest_kd_stall_pullback.py`、`backtest_weekly_kd.py`、`backtest_revenue_stall_filter.py`、`backtest_stall_x_revenue.py`）納入版控或保留於本機。
+
+### 踩坑
+- 無；確保選股頁與回測共用 `momentum_score.momentum_features` 且限制只取基準日前 `LOOKBACK` 根日線，避免雲端資料長度差異導致分數不一致。
+
+
