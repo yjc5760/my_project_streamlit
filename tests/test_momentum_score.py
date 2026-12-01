@@ -66,7 +66,7 @@ def test_add_momentum_and_pick():
             raise RuntimeError("抓不到")
         return hist[code]
     out = ms.add_momentum(view, price_fn, pd.Timestamp("2030-01-01"))
-    assert np.isnan(out.loc[3, "動能分數"]) and out.loc[3, "鈍化"] is None
+    assert np.isnan(out.loc[3, "動能分數"]) and pd.isna(out.loc[3, "鈍化"])
     assert set(out.loc[1, ms.FLAGS]) <= {"✓", ""}
     picked = ms.pick_by_momentum(out, 2)
     assert list(picked["代碼"]) == ["1102", "1103"]              # 同分依原排名
