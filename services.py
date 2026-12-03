@@ -258,6 +258,41 @@ def rebalance_list(cur: pd.DataFrame, prev: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(["_o", "_r"]).drop(columns=["_o", "_r"]).reset_index(drop=True)
 
 
+def revenue_rebalance_day(ym: int, is_trading_day: Callable) -> pd.Timestamp:
+    """資料月份 ym 的換股日：次月 11 日起第一個交易日（is_trading_day(date) → bool；沒有日線日曆時用）。"""
+    d = revenue_cutoff(ym)
+    for _ in range(30):
+        if is_trading_day(d.date()):
+            return d
+        d += pd.Timedelta(days=1)
+    return revenue_cutoff(ym)
+
+
+def revenue_rebalance_plan(matches: pd.DataFrame, params: dict, price_fn: Callable[[str], pd.DataFrame],
+                           today: pd.Timestamp, mom_n: int | None = None, top_n: int = REV_TOP_N,
+                           min_vol_lots: float = REV_MIN_VOL_LOTS) -> dict:
+    """
+    本月換股計畫（選股頁「換股清單」的無介面版，MCP／排程用）：
+    本月名單（前 top_n＋均量；mom_n 有值時再依動能分數取 mom_n 檔）、上月同規則名單、買進／續抱／賣出。
+    均量與動能分數都只用各自換股基準日以前的日線；還沒到基準日就用到 today 為止（名單可能不完整）。
+    """
+    from momentum_score import add_momentum, pick_by_momentum
+    cur_ym = max((parse_ym(v) or 0) for v in matches["營收月份"])
+    cutoff = revenue_cutoff(cur_ym)
+    before = min(cutoff, pd.Timestamp(today).normalize() + pd.Timedelta(days=1))
+    cur = rank_revenue(matches, lambda c: vol20_lots_asof(price_fn(c), before), top_n, min_vol_lots)
+    prev_ym, prev = previous_ranked(params, cur_ym, price_fn, top_n, min_vol_lots)
+    if mom_n:
+        cur = pick_by_momentum(add_momentum(cur, price_fn, before), mom_n)
+        prev = pick_by_momentum(add_momentum(prev, price_fn, revenue_cutoff(prev_ym)), mom_n)
+        a, b = (d.assign(排名=d["動能排名"]) for d in (cur, prev))
+    else:
+        a, b = cur, prev
+    return {"cur_ym": cur_ym, "prev_ym": prev_ym, "cutoff": cutoff, "before": before,
+            "complete": pd.Timestamp(today).normalize() >= cutoff,
+            "current": cur, "previous": prev, "actions": rebalance_list(a, b)}
+
+
 def rank_revenue(matches: pd.DataFrame, vol_fn: Callable[[str], float | None],
                  top_n: int = REV_TOP_N, min_vol_lots: float = REV_MIN_VOL_LOTS) -> pd.DataFrame:
     """

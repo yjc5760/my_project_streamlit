@@ -164,6 +164,13 @@ python revenue_screener.py --diag 2402,6712       # 逐條件診斷＋歷年同�
 
 ---
 
+## 每月換股通知（GitHub Actions）
+
+`.github/workflows/rebalance.yml` 每月 11～14 日台北時間 07:43 執行 `rebalance_notify.py`：當天是換股日（11 日起第一個交易日）才算出「前 20 依動能分數取 10 檔」的買進／續抱／賣出，開一則 Issue 並 @ 擁有者，由 GitHub 寄通知信。全部在雲端執行，不需要本機電腦。
+- 測試：Actions 頁 → rebalance-notify → Run workflow（預設 force，不是換股日也會產生）。
+- 建議在 repo 的 Secrets 設 `FINMIND_API_TOKEN`（沒設也能跑，額度較低）。
+- 抓不到最新月營收時，Issue 標題會有 ⚠️ 並註明用的是哪個月的舊資料。
+
 ## MCP Server（給 Antigravity 等 AI 工具呼叫）
 
 `mcp_server.py` 把側邊欄的功能開放成 MCP 工具（另有 `drawdown_backtest`、`earnings_call_materials` 等只有 MCP 版），在本機以 stdio 執行。Streamlit Cloud 只執行 `streamlit_app.py`、只安裝 `requirements.txt`，不受影響。
@@ -173,6 +180,7 @@ python revenue_screener.py --diag 2402,6712       # 逐條件診斷＋歷年同�
 | `concentration_pick` | 1日籌碼集中度選股（可附日 KD／I 值） |
 | `my_stock_103` | 我的選股103（本機計算），8 個條件皆可傳參數 |
 | `monthly_revenue_pick` | 月營收選股；另回傳 `backtested_view`（回測驗證版：最弱月超越前高前 `top_n` 檔、20 日均量 ≥ `min_volume_lots` 張；`top_n=0` 不算） |
+| `revenue_rebalance` | 月營收每月換股清單：前 `top_n`＋均量 → 依動能分數取 `mom_n` 檔（預設 10），和上月同規則名單比較，回傳買進／續抱／賣出、換股日、前一收盤價 |
 | `gain_ranking` | 漲幅排行榜，`market` = 上市／上櫃 |
 | `stock_analysis` | 個股分析：K、D、I 值，三張圖另存成 `mcp_output/*.html` |
 | `quality_pick` | 四條件選股：月營收選股 → ② 營收 YoY 不減速 → ③ MA5、MA10 > MA20 → ① 大戶（>400 張）持續增加 → ④ 營業現金流 TTM 連續上升；回傳各關通過檔數與每檔卡關原因 |

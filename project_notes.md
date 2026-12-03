@@ -285,3 +285,25 @@
 - 無；確保選股頁與回測共用 `momentum_score.momentum_features` 且限制只取基準日前 `LOOKBACK` 根日線，避免雲端資料長度差異導致分數不一致。
 
 
+## 2026-12-03 收工
+
+### 完成事項
+1. **月營收每月換股計畫共用邏輯 (`services.py`, `tests/test_services.py`)**：
+   - 新增 `revenue_rebalance_day` 與 `revenue_rebalance_plan`，整合「前 `top_n`（20 檔）＋20 日均量（≥500 張）→ 依動能分數取 `mom_n` 檔」與上月名單比對（買進／續抱／賣出），並以換股基準日（或 `today`）以前之日線計算。
+   - 於 `tests/test_services.py` 新增換股計畫與換股日跳過週末之單元測試。
+2. **MCP 工具擴充 (`mcp_server.py`, `README.md`)**：
+   - 新增 `revenue_rebalance` MCP 工具，回傳本月換股買進／續抱／賣出清單、換股日與前一收盤價，並於未達公告截止日（11 日）或使用快取時附上提醒。
+3. **每月換股自動通知排程 (`rebalance_notify.py`, `.github/workflows/rebalance.yml`, `README.md`)**：
+   - 新增 GitHub Actions 排程（台北時間每月 11～14 日 07:43 執行，支援 `workflow_dispatch` 手動強制測試），於換股日計算「前 20 依動能分數取 10 檔」清單並自動開立 Issue `@` 擁有者發送通知信。
+   - 更新 `README.md` 補充排程通知與 `revenue_rebalance` 工具說明。
+
+### 下一步
+- Commit 並 Push 後，至 GitHub Actions 手動觸發 `rebalance-notify`（`workflow_dispatch`）驗證 Issue 產生與通知信是否正常，並視需要於 Repo Secrets 設定 `FINMIND_API_TOKEN`。
+- 於有 `pytest` 的環境執行 `pytest` 確認全套測試通過（本機目前環境未安裝 `pytest`）。
+- 確認其他未追蹤檔案（`backtest_103_filters.py`、`backtest_volume_filter.py`、PDF 參考檔等）是否保留於本機或另行處理。
+
+### 踩坑
+- 無特殊踩坑；排程端設定 `DISABLE_DISK_MEMO=1` 避免無狀態 runner 殘留快取問題，計算失敗時仍產出通知檔避免靜默失敗被誤判為無須換股。
+
+
+

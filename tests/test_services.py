@@ -153,3 +153,39 @@ def test_previous_ranked_uses_previous_month_and_cutoff(monkeypatch):
                                             202610, price_fn, top_n=20, min_vol_lots=500)
     assert prev_ym == 202609 and seen["ym"] == 202609
     assert list(out["代碼"]) == ["A"]                                   # B 量不足
+
+
+# ── 月營收換股計畫（MCP revenue_rebalance／每月排程用）─────────────────────────
+def _plan_inputs(monkeypatch):
+    idx = pd.bdate_range("2026-03-02", "2026-12-10")
+    px = pd.DataFrame({"high": 10.0, "low": 9.0, "close": 9.5, "volume": 2_000_000.0}, index=idx)
+    cur = pd.DataFrame({"代碼": ["1101", "1102", "1103"], "名稱": ["甲", "乙", "丙"],
+                        "營收月份": ["2026/11"] * 3, "最弱月超越前高(%)": [30.0, 20.0, 10.0]})
+    prev = pd.DataFrame({"排名": [1, 2], "代碼": ["1103", "1104"], "名稱": ["丙", "丁"],
+                         "最弱月超越前高(%)": [9.0, 8.0], "20日均量(張)": [2000, 2000]})
+    monkeypatch.setattr(services, "previous_ranked", lambda *a, **k: (202610, prev))
+    return cur, (lambda c: px)
+
+
+def test_revenue_rebalance_plan_actions(monkeypatch):
+    cur, price_fn = _plan_inputs(monkeypatch)
+    plan = services.revenue_rebalance_plan(cur, {}, price_fn, pd.Timestamp("2026-12-11"), mom_n=2, top_n=3, min_vol_lots=500)
+    assert (plan["cur_ym"], plan["prev_ym"], plan["complete"]) == (202611, 202610, True)
+    assert plan["cutoff"] == plan["before"] == pd.Timestamp("2026-12-11")
+    assert list(plan["current"]["代碼"]) == ["1101", "1102"]          # 同分依原排名取 2 檔
+    acts = dict(zip(plan["actions"]["代碼"], plan["actions"]["動作"]))
+    assert acts == {"1101": "買進", "1102": "買進", "1103": "賣出", "1104": "賣出"}
+
+
+def test_revenue_rebalance_plan_before_cutoff_is_incomplete(monkeypatch):
+    cur, price_fn = _plan_inputs(monkeypatch)
+    plan = services.revenue_rebalance_plan(cur, {}, price_fn, pd.Timestamp("2026-12-03"), mom_n=None, top_n=3, min_vol_lots=500)
+    assert plan["complete"] is False and plan["before"] == pd.Timestamp("2026-12-04")
+    acts = dict(zip(plan["actions"]["代碼"], plan["actions"]["動作"]))
+    assert acts == {"1101": "買進", "1102": "買進", "1103": "續抱", "1104": "賣出"}
+
+
+def test_revenue_rebalance_day_skips_weekend():
+    day = services.revenue_rebalance_day(202608, lambda d: d.weekday() < 5)   # 2026-09-11 是週五
+    assert day == pd.Timestamp("2026-09-11")
+    assert services.revenue_rebalance_day(202603, lambda d: d.weekday() < 5) == pd.Timestamp("2026-04-13")  # 4/11 週六

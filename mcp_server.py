@@ -305,6 +305,76 @@ async def monthly_revenue_pick(
     return await _in_thread(_run_rev, params, int(top_n), float(min_volume_lots))
 
 
+def _last_close(code: str, before: pd.Timestamp) -> tuple[str | None, float | None]:
+    try:
+        df = _price_history(code)
+        c = df["close" if "close" in df else "Close"].dropna()
+        c = c[pd.to_datetime(c.index) < before]
+        return (str(pd.Timestamp(c.index[-1]).date()), _num(c.iloc[-1])) if len(c) else (None, None)
+    except Exception:                               # noqa: BLE001  抓不到日線
+        return None, None
+
+
+def _run_rebalance(params: dict, mom_n: int, top_n: int, min_volume_lots: float) -> dict:
+    from market_calendar import is_trading_day, now_tw
+    res, stale = _with_lkg(lkg_key("screen_revenue", params), services.run_screen_revenue, params)
+    today = pd.Timestamp(now_tw().date())
+    plan = services.revenue_rebalance_plan(res["matches"], params, _price_history, today,
+                                           mom_n or None, top_n, min_volume_lots)
+    cur_ym, prev_ym, cutoff = plan["cur_ym"], plan["prev_ym"], plan["cutoff"]
+    day = services.revenue_rebalance_day(cur_ym, is_trading_day)
+    acts = plan["actions"].copy()
+    px = {c: _last_close(c, plan["before"]) for c in acts["代碼"]} if not acts.empty else {}
+    acts["收盤日"] = acts["代碼"].map(lambda c: px[c][0])
+    acts["前一收盤"] = acts["代碼"].map(lambda c: px[c][1])
+    n_hold = len(plan["current"])
+    notes = list(res["notes"])
+    if not plan["complete"]:
+        notes.append(f"{cur_ym // 100}/{cur_ym % 100:02d} 月營收要到 {cutoff:%m/%d} 才確定全部公告，目前名單可能不完整，不要據此下單")
+    if stale:
+        notes.append("月營收資料是上次成功的快取（這次抓取失敗），名單可能不是最新")
+    return {
+        "queried_at": _now(),
+        "rule": f"月營收選股 → 最弱月超越前高前 {top_n} 檔（20 日均量 ≥ {min_volume_lots:g} 張）"
+                + (f" → 依動能分數取 {mom_n} 檔（同分依排名）" if mom_n else "")
+                + "；等權重；換股日開盤買賣（回測假設）",
+        "data_month": f"{cur_ym // 100}/{cur_ym % 100:02d}",
+        "previous_data_month": f"{prev_ym // 100}/{prev_ym % 100:02d}",
+        "rebalance_date": str(day.date()),
+        "today_is_rebalance_date": bool(today == day),
+        "revenue_complete": bool(plan["complete"]),
+        "features_use_prices_before": str(plan["before"].date()),
+        "target_weight_pct": _num(100 / n_hold) if n_hold else None,
+        "counts": {k: int(v) for k, v in acts["動作"].value_counts().items()} if not acts.empty else {},
+        "actions": _records(acts),
+        "current_list": _records(plan["current"]),
+        "previous_list": _records(plan["previous"]),
+        "fetch_errors": res["errors"],
+        "notes": notes,
+        "stale": stale,
+    }
+
+
+@mcp.tool()
+async def revenue_rebalance(
+    mom_n: int = 10,
+    top_n: int = 20,
+    min_volume_lots: float = 500,
+) -> dict:
+    """月營收選股的每月換股清單：本月名單 vs 上月名單 → 買進／續抱／賣出，附換股日與前一收盤價。
+
+    名單＝月營收選股中「最弱月超越前高」前 top_n 檔（20 日均量 ≥ min_volume_lots 張），再依動能分數取 mom_n 檔。
+    回測假設：資料月份次月 11 日起第一個交易日開盤換股、等權重。revenue_complete=False 時名單不完整。
+
+    Args:
+        mom_n: 依動能分數取幾檔（預設 10；0＝不看分數，前 top_n 檔全買）。
+        top_n: 候選池大小（預設 20）。
+        min_volume_lots: 20 日均量下限（張，預設 500）。
+    """
+    params = asdict(RevenueParams())
+    return await _in_thread(_run_rebalance, params, int(mom_n), int(top_n), float(min_volume_lots))
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # 工具 4、5：漲幅排行榜（上市／上櫃）
 # ──────────────────────────────────────────────────────────────────────────────
